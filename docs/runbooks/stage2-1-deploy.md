@@ -144,14 +144,15 @@ aws organizations move-account --account-id "$SANDBOX_ID" --source-parent-id "$R
 
 ### 1-4. sandbox アカウントをスタックに取り込む
 
-インポートは、いまあるアカウントを CloudFormation の管理に入れるだけで、アカウント自体は変わらない。
+インポートは、いまあるアカウントを CloudFormation の管理に入れるだけで、アカウント自体は変わらない。出力（`Outputs`）とタグはインポートと同時に付けられないので、`Outputs` を除いた写しで取り込み、そのあと元のテンプレートで足す。
 
 ```bash
 read -r NAME < <(aws organizations describe-account --account-id "$SANDBOX_ID" --query Account.Name --output text)
 read -r MAIL < <(aws organizations describe-account --account-id "$SANDBOX_ID" --query Account.Email --output text)
+sed '/^Outputs:/,$d' templates/org/accounts.yaml > ~/accounts-import.yaml
 STACK=aws-platform-org-accounts; CS=import-$(date +%Y%m%d%H%M)
 aws cloudformation create-change-set --stack-name $STACK --change-set-name $CS --change-set-type IMPORT \
-  --template-body file://templates/org/accounts.yaml --tags Key=project,Value=aws-platform \
+  --template-body file://$HOME/accounts-import.yaml \
   --parameters "ParameterKey=SandboxAccountName,ParameterValue=$NAME" "ParameterKey=SandboxAccountEmail,ParameterValue=$MAIL" \
   --resources-to-import "[{\"ResourceType\":\"AWS::Organizations::Account\",\"LogicalResourceId\":\"SandboxAccount\",\"ResourceIdentifier\":{\"AccountId\":\"$SANDBOX_ID\"}}]"
 aws cloudformation wait change-set-create-complete --stack-name $STACK --change-set-name $CS
@@ -164,12 +165,16 @@ aws cloudformation wait stack-import-complete --stack-name $STACK
 aws cloudformation detect-stack-drift --stack-name $STACK
 sleep 30; aws cloudformation describe-stack-resource-drifts --stack-name $STACK --query 'StackResourceDrifts[].[LogicalResourceId,StackResourceDriftStatus]' --output text
 ```
+ドリフトが `IN_SYNC` なのを見てから、出力とタグを足す。名前とメールアドレスは、インポートのときの値が引き継がれる。
+```bash
+plan aws-platform-org-accounts org/accounts.yaml
+aws cloudformation describe-change-set --change-set-name "$CS" --query 'Changes[].ResourceChange.Details[].Target.[Attribute,Name]' --output text
+```
+`Modify` が `SandboxAccount` の 1 行で、`Replacement` が `False`、変わるのが `Tags` だけなら `run`。`AccountName` や `Email` が出たら実行しない（CloudFormation からは変えられず、更新もロールバックも失敗する）。
 
 **確かめる**
-- [ ] ドリフトが `IN_SYNC`。
+- [ ] `run` の最後が `UPDATE_COMPLETE`。
 - [ ] `aws cloudformation list-exports --query 'Exports[].Name'` に `aws-platform-sandbox-account-id` がある。
-
-新しいスタックへのインポートで、出力（`Outputs`）も一緒に作れるかは【未検証】（文書に書かれていない）。変更セットの作成がその理由で失敗したら、テンプレートの `Outputs` を消した写しでインポートし、続けて元のテンプレートで `plan aws-platform-org-accounts org/accounts.yaml` と `run` を行う。
 
 ### 1-5. Identity Center の権限を置く
 
@@ -196,10 +201,10 @@ plan aws-platform-org-identity org/identity.yaml InstanceArn=$INSTANCE_ARN Owner
 
 1-5 で入り直しているので、先に「0. CloudShell の準備」を行う。
 
-ポリシーを置く前に、Access Analyzer の検査に**必ず**通す。検査に通るかは【未検証】（まだ実行していない）。
+ポリシーを置く前に、Access Analyzer の検査に**必ず**通す。
 
 ```bash
-pip3 install --user -q pyyaml
+python3 -c 'import yaml' 2>/dev/null || pip3 install -q pyyaml
 python3 - <<'PY'
 import json, subprocess, yaml
 class L(yaml.SafeLoader): pass
@@ -215,7 +220,7 @@ PY
 
 **確かめる**
 - [ ] 5 つのポリシーの名前（テンプレートの論理 ID）がすべて出て、それぞれの結果が `[…]` の一覧（空なら `[]`）になっている。`An error occurred` などが出たら、検査できていない。
-- [ ] `ERROR` と `SECURITY_WARNING` が 1 つもない。あれば、置かずに記録して相談する。`apigateway:TagResource` が存在しない操作だと言われるのは想定内（AWS の一覧に載っていない）。
+- [ ] `ERROR` と `SECURITY_WARNING` が、次の 2 件のほかにない。あれば、置かずに記録して相談する。`apigateway:TagResource` と `apigateway:UntagResource` が存在しない操作だという `ERROR` は想定内（AWS の一覧に載っていない）。
 
 検査に通ったら置く。
 
@@ -319,7 +324,7 @@ plan aws-platform-org-budget org/budget.yaml NotificationEmail=<通知先のメ�
 
 ## 終わったら
 
-- [ ] 11 個のスタックがすべて `CREATE_COMPLETE`（`aws-platform-org-accounts` は `IMPORT_COMPLETE`）。
+- [ ] 11 個のスタックがすべて `CREATE_COMPLETE`（`aws-platform-org-accounts` は `UPDATE_COMPLETE`）。
 - [ ] [拒否テスト](stage2-2-deny-tests.md)と[凍結の訓練](stage2-3-freeze-drill.md)へ進む。両方が終わるまで、AI に sandbox の権限を渡さない。
 
 ## 困ったとき
