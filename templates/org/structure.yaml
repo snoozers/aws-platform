@@ -1,0 +1,27 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  組織の OU。スタック名は aws-platform-org-structure。管理アカウントの東京に置く。
+  組織そのものと sandbox アカウントは、段階 1 で人がコンソールで作る。本番の OU は、本番を組織に入れるとき（段階 3）に足す。
+
+Parameters:
+  OrganizationRootId:
+    Type: String
+    AllowedPattern: ^r-[0-9a-z]{4,32}$
+    Description: 組織のルートの ID（r- で始まる）
+
+Resources:
+  # SCP と RCP はこの OU に付ける。sandbox を足すときも、この OU に入れるだけで同じ上限がかかる。
+  SandboxOu:
+    Type: AWS::Organizations::OrganizationalUnit
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: Sandbox
+      ParentId: !Ref OrganizationRootId
+
+Outputs:
+  SandboxOuId:
+    Description: sandbox の OU の ID
+    Value: !Ref SandboxOu
+    Export:
+      Name: aws-platform-sandbox-ou-id

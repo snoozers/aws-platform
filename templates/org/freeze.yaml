@@ -1,0 +1,662 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  sandbox の凍結の仕組み。スタック名は aws-platform-org-freeze。管理アカウントの東京に置く。
+  1 段目（FreezeStateMachine）は、sandbox の急増のアラームを合図に、凍結用の SCP を sandbox に付ける。
+  2 段目（StopStateMachine）は、SCP が付いたことを合図に、sandbox の全関数の同時実行数を 0 にし、API Gateway の API を消す。
+  2 段目の合図はバージニア北部に出るので、org/freeze-forwarder.yaml が東京に転送する。
+  Budgets のアクションや人が SCP を付けたときも、2 段目は同じように動く。
+
+Parameters:
+  OrganizationId:
+    Type: String
+    AllowedPattern: ^o-[a-z0-9]{10,32}$
+    Description: 組織の ID（o- で始まる）
+  NotificationEmail:
+    Type: String
+    Description: 凍結の通知を受け取るメールアドレス
+
+Resources:
+  # 中身はアカウントの状態と時刻だけで、秘密を含まない。
+  Topic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: aws-platform-freeze
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref Topic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # 失敗の通知（FailureRule）だけがサービスとして送る。状態マシンは自分のロールの権限で送る。
+  TopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref Topic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowFailureRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref Topic
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt FailureRule.Arn
+
+  # ---- 1 段目: 拒否する ----
+  FreezeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: org-guard-freeze
+      Description: Attaches the quarantine SCP to the sandbox account
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: freeze
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 付けるだけで、外す権限は持たせない（解除は人が決める）。
+              - Effect: Allow
+                Action: organizations:AttachPolicy
+                Resource:
+                  - !Sub
+                    - arn:${AWS::Partition}:organizations::${AWS::AccountId}:policy/${OrganizationId}/service_control_policy/${PolicyId}
+                    - PolicyId: !ImportValue aws-platform-quarantine-policy-id
+                  - !Sub
+                    - arn:${AWS::Partition}:organizations::${AWS::AccountId}:account/${OrganizationId}/${SandboxId}
+                    - SandboxId: !ImportValue aws-platform-sandbox-account-id
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref Topic
+
+  FreezeStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: org-guard-freeze
+      RoleArn: !GetAtt FreezeRole.Arn
+      DefinitionSubstitutions:
+        PolicyId: !ImportValue aws-platform-quarantine-policy-id
+        SandboxId: !ImportValue aws-platform-sandbox-account-id
+        TopicArn: !Ref Topic
+      Definition:
+        QueryLanguage: JSONata
+        StartAt: AttachQuarantine
+        TimeoutSeconds: 900
+        States:
+          AttachQuarantine:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:organizations:attachPolicy
+            Arguments:
+              PolicyId: ${PolicyId}
+              TargetId: ${SandboxId}
+            Assign:
+              result: 凍結用の SCP を付けました。
+            Retry:
+              - ErrorEquals:
+                  - Organizations.DuplicatePolicyAttachmentException
+                MaxAttempts: 0
+              - ErrorEquals:
+                  - States.ALL
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 6
+            Catch:
+              - ErrorEquals:
+                  - Organizations.DuplicatePolicyAttachmentException
+                Assign:
+                  result: 凍結用の SCP は、すでに付いていました。
+                Next: Notify
+            Next: Notify
+          Notify:
+            Type: Task
+            Resource: arn:aws:states:::sns:publish
+            Arguments:
+              TopicArn: ${TopicArn}
+              Subject: "[aws-platform] sandbox frozen"
+              Message: >-
+                {% 'sandbox を凍結しました。' & $result & '\n時刻: ' & $now() & '\n理由: ' & $string($states.context.Execution.Input) %}
+            Retry:
+              - ErrorEquals:
+                  - States.ALL
+                MaxAttempts: 3
+            End: true
+
+  # ---- 2 段目: 止める ----
+  StopRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: org-guard-stop
+      Description: Assumes the stopper role in the sandbox account
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: stop
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !Sub
+                  - arn:${AWS::Partition}:iam::${SandboxId}:role/org-guard-stopper
+                  - SandboxId: !ImportValue aws-platform-sandbox-account-id
+              # 分散 Map（Mode: DISTRIBUTED）が、自分の子の実行を始めて結果を読むため。
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:org-guard-stop
+              - Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:org-guard-stop:*
+              - Effect: Allow
+                Action: organizations:ListTargetsForPolicy
+                Resource: !Sub
+                  - arn:${AWS::Partition}:organizations::${AWS::AccountId}:policy/${OrganizationId}/service_control_policy/${PolicyId}
+                  - PolicyId: !ImportValue aws-platform-quarantine-policy-id
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref Topic
+
+  # API は消す。公開の URL は SCP では止まらず、外部へ中継する API は関数を通らないため（sandbox なので IaC から作り直せる）。
+  # 先に関数を止め、API はそのあとで消す。API の処理が失敗しても、関数の停止を妨げないため。
+  # 全関数と API を 2 回まわる。1 回目の間に、SCP が行き渡る前に作られたものがあっても、2 回目で止める。
+  # 予約を 0 にできない関数は消す（アカウントの同時実行の上限が小さいと、予約できない可能性がある。sandbox なので IaC から戻せる）。
+  # 2 回目の前に凍結が解かれていたら、そこで終わる（戻した関数をまた止めないため）。
+  # 1 つの関数で失敗しても残りは続け、最後に失敗として知らせる。
+  # 関数が数百個あっても実行履歴の上限（25,000 イベント）に届かないよう、関数ごとの処理は分散 Map の子の実行に分ける。
+  # 分散 Map は外側の変数を参照できないと文書にあるので、StopEach には変数でなく入力で渡し、数えるのは次の CountPage で行う。
+  # 一覧は 1 回 10 件ずつ読む。環境変数が大きい関数が並んでも、状態のデータの上限（256 KiB）を超えないようにするため。
+  StopStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: org-guard-stop
+      RoleArn: !GetAtt StopRole.Arn
+      DefinitionSubstitutions:
+        StopperRoleArn: !Sub
+          - arn:${AWS::Partition}:iam::${SandboxId}:role/org-guard-stopper
+          - SandboxId: !ImportValue aws-platform-sandbox-account-id
+        SandboxId: !ImportValue aws-platform-sandbox-account-id
+        SandboxOuId: !ImportValue aws-platform-sandbox-ou-id
+        PolicyId: !ImportValue aws-platform-quarantine-policy-id
+        TopicArn: !Ref Topic
+      Definition:
+        QueryLanguage: JSONata
+        StartAt: Init
+        TimeoutSeconds: 10800
+        States:
+          Init:
+            Type: Pass
+            Assign:
+              round: 1
+              marker: ""
+              stopped: 0
+              failed: 0
+              apis: 0
+              laps: 0
+            Next: ListFunctions
+          ListFunctions:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:lambda:listFunctions
+            Credentials:
+              RoleArn: ${StopperRoleArn}
+            Arguments: "{% $marker = '' ? {'MaxItems': 10} : {'MaxItems': 10, 'Marker': $marker} %}"
+            Assign:
+              nextMarker: "{% $exists($states.result.NextMarker) ? $states.result.NextMarker : '' %}"
+            Output:
+              names: "{% [$states.result.Functions.FunctionName] %}"
+            Retry:
+              - ErrorEquals:
+                  - States.ALL
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 6
+            Next: StopEach
+          StopEach:
+            Type: Map
+            Items: "{% $states.input.names %}"
+            MaxConcurrency: 5
+            ToleratedFailurePercentage: 100
+            ItemProcessor:
+              ProcessorConfig:
+                Mode: DISTRIBUTED
+                ExecutionType: EXPRESS
+              StartAt: SetConcurrencyToZero
+              States:
+                SetConcurrencyToZero:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:lambda:putFunctionConcurrency
+                  Credentials:
+                    RoleArn: ${StopperRoleArn}
+                  Arguments:
+                    FunctionName: "{% $states.input %}"
+                    ReservedConcurrentExecutions: 0
+                  Output: ok
+                  Retry:
+                    - ErrorEquals:
+                        - Lambda.TooManyRequestsException
+                        - Lambda.ResourceConflictException
+                        - Lambda.ServiceException
+                      IntervalSeconds: 2
+                      BackoffRate: 2
+                      MaxAttempts: 5
+                  Catch:
+                    - ErrorEquals:
+                        - Lambda.ResourceNotFoundException
+                      Output: ok
+                      Next: Done
+                    - ErrorEquals:
+                        - States.ALL
+                      Output: "{% $states.input %}"
+                      Next: DeleteFunction
+                  End: true
+                DeleteFunction:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:lambda:deleteFunction
+                  Credentials:
+                    RoleArn: ${StopperRoleArn}
+                  Arguments:
+                    FunctionName: "{% $states.input %}"
+                  Output: ok
+                  Retry:
+                    - ErrorEquals:
+                        - States.ALL
+                      IntervalSeconds: 2
+                      BackoffRate: 2
+                      MaxAttempts: 5
+                  Catch:
+                    - ErrorEquals:
+                        - States.ALL
+                      Output: failed
+                      Next: Done
+                  End: true
+                Done:
+                  Type: Succeed
+            Output:
+              total: "{% $count($states.input.names) %}"
+              ok: "{% $count($states.result[$ = 'ok']) %}"
+            Catch:
+              - ErrorEquals:
+                  - States.ALL
+                Output:
+                  total: "{% $count($states.input.names) %}"
+                  ok: 0
+                Next: CountPage
+            Next: CountPage
+          CountPage:
+            Type: Pass
+            Assign:
+              stopped: "{% $stopped + $states.input.ok %}"
+              failed: "{% $failed + $states.input.total - $states.input.ok %}"
+              marker: "{% $nextMarker %}"
+            Next: MorePages
+          MorePages:
+            Type: Choice
+            Choices:
+              - Condition: "{% $marker != '' %}"
+                Next: ListFunctions
+            Default: ListApis
+          # 応答には API ごとのタグなども入る。大きなタグが付いていても状態のデータの上限（256 KiB）を超えないよう、3 件ずつ読む。
+          ListApis:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:apigatewayv2:getApis
+            Credentials:
+              RoleArn: ${StopperRoleArn}
+            Arguments:
+              MaxResults: "3"
+            Assign:
+              laps: "{% $laps + 1 %}"
+            Output:
+              ids: "{% [$states.result.Items.ApiId] %}"
+            Retry:
+              - ErrorEquals:
+                  - States.ALL
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 6
+            Catch:
+              # States.ALL では捕まえられないので、名前で書く。
+              - ErrorEquals:
+                  - States.DataLimitExceeded
+                Assign:
+                  failed: "{% $failed + 1 %}"
+                Next: RoundDone
+              - ErrorEquals:
+                  - States.ALL
+                Assign:
+                  failed: "{% $failed + 1 %}"
+                Next: RoundDone
+            Next: AnyApis
+          AnyApis:
+            Type: Choice
+            Choices:
+              - Condition: "{% $count($states.input.ids) > 0 %}"
+                Next: DeleteEachApi
+            Default: RoundDone
+          DeleteEachApi:
+            Type: Map
+            Items: "{% $states.input.ids %}"
+            MaxConcurrency: 3
+            ItemProcessor:
+              ProcessorConfig:
+                Mode: INLINE
+              StartAt: DeleteApi
+              States:
+                DeleteApi:
+                  Type: Task
+                  Resource: arn:aws:states:::aws-sdk:apigatewayv2:deleteApi
+                  Credentials:
+                    RoleArn: ${StopperRoleArn}
+                  Arguments:
+                    ApiId: "{% $states.input %}"
+                  Output: ok
+                  Retry:
+                    - ErrorEquals:
+                        - ApiGatewayV2.NotFoundException
+                      MaxAttempts: 0
+                    - ErrorEquals:
+                        - States.ALL
+                      IntervalSeconds: 2
+                      BackoffRate: 2
+                      MaxAttempts: 5
+                  Catch:
+                    - ErrorEquals:
+                        - ApiGatewayV2.NotFoundException
+                      Output: gone
+                      Next: ApiDone
+                    - ErrorEquals:
+                        - States.ALL
+                      Output: failed
+                      Next: ApiDone
+                  End: true
+                ApiDone:
+                  Type: Succeed
+            Assign:
+              apis: "{% $apis + $count($states.result[$ = 'ok']) %}"
+              failed: "{% $failed + $count($states.result[$ = 'failed']) %}"
+            Output:
+              total: "{% $count($states.result) %}"
+              failed: "{% $count($states.result[$ = 'failed']) %}"
+            Catch:
+              # States.ALL では捕まえられないので、名前で書く。
+              - ErrorEquals:
+                  - States.DataLimitExceeded
+                Assign:
+                  failed: "{% $failed + 1 %}"
+                Next: RoundDone
+              - ErrorEquals:
+                  - States.ALL
+                Assign:
+                  failed: "{% $failed + 1 %}"
+                Next: RoundDone
+            Next: MoreApis
+          # 消すと一覧がずれるので、続きを読まずに、空になるまで先頭から読み直す。
+          # 全部失敗したら先へ進む。一覧への反映が遅れても回り続けないよう、回数にも上限を置く。
+          MoreApis:
+            Type: Choice
+            Choices:
+              - Condition: "{% $states.input.failed = $states.input.total %}"
+                Next: RoundDone
+              - Condition: "{% $laps >= 300 %}"
+                Next: TooManyApis
+            Default: WaitForApiList
+          WaitForApiList:
+            Type: Wait
+            Seconds: 2
+            Next: ListApis
+          TooManyApis:
+            Type: Pass
+            Assign:
+              failed: "{% $failed + 1 %}"
+            Next: RoundDone
+          RoundDone:
+            Type: Choice
+            Choices:
+              - Condition: "{% $round = 1 %}"
+                Next: Notify
+            Default: FinalNotify
+          Notify:
+            Type: Task
+            Resource: arn:aws:states:::sns:publish
+            Arguments:
+              TopicArn: ${TopicArn}
+              Subject: "[aws-platform] sandbox functions stopped"
+              Message: >-
+                {% 'sandbox の関数を止め、API を消しました（1 回目）。関数: ' & $string($stopped) & ' 個、API: ' & $string($apis) & ' 個、失敗: ' & $string($failed) & ' 個。5 分後にもう一度確かめます。\n時刻: ' & $now() & '\n理由: ' & $string($states.context.Execution.Input.detail.userIdentity.arn) & ' が SCP を付けた' %}
+            # 知らせるのに失敗しても、2 回目の停止は必ず行う。
+            Catch:
+              - ErrorEquals:
+                  - States.ALL
+                Next: WaitForPropagation
+            Next: WaitForPropagation
+          WaitForPropagation:
+            Type: Wait
+            Seconds: 300
+            Assign:
+              round: 2
+              marker: ""
+              stopped: 0
+              failed: 0
+              apis: 0
+              laps: 0
+            Next: CheckStillFrozen
+          CheckStillFrozen:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:organizations:listTargetsForPolicy
+            Arguments:
+              PolicyId: ${PolicyId}
+            Assign:
+              frozen: "{% '${SandboxId}' in $states.result.Targets.TargetId or '${SandboxOuId}' in $states.result.Targets.TargetId or $exists($states.result.NextToken) %}"
+            Retry:
+              - ErrorEquals:
+                  - States.ALL
+                IntervalSeconds: 2
+                BackoffRate: 2
+                MaxAttempts: 4
+            # 確かめられないときは、止めるほうに倒す。
+            Catch:
+              - ErrorEquals:
+                  - States.ALL
+                Next: ListFunctions
+            Next: IsStillFrozen
+          IsStillFrozen:
+            Type: Choice
+            Choices:
+              - Condition: "{% $frozen %}"
+                Next: ListFunctions
+            Default: Released
+          Released:
+            Type: Task
+            Resource: arn:aws:states:::sns:publish
+            Arguments:
+              TopicArn: ${TopicArn}
+              Subject: "[aws-platform] sandbox already released"
+              Message: 凍結が解かれていたので、2 回目の停止は行いませんでした。
+            End: true
+          FinalNotify:
+            Type: Task
+            Resource: arn:aws:states:::sns:publish
+            Arguments:
+              TopicArn: ${TopicArn}
+              Subject: "[aws-platform] sandbox stop finished"
+              Message: >-
+                {% 'sandbox の停止が終わりました（2 回目）。関数: ' & $string($stopped) & ' 個、API: ' & $string($apis) & ' 個。実行中だった関数は、最長 15 分残ります。止められなかった関数・API: ' & $string($failed) & ' 個。\n時刻: ' & $now() %}
+            Retry:
+              - ErrorEquals:
+                  - States.ALL
+                MaxAttempts: 3
+            Next: AnyFailed
+          AnyFailed:
+            Type: Choice
+            Choices:
+              - Condition: "{% $failed > 0 %}"
+                Next: SomeNotStopped
+            Default: Finished
+          SomeNotStopped:
+            Type: Fail
+            Error: SomeNotStopped
+          Finished:
+            Type: Succeed
+
+  # ---- 合図 ----
+  # sandbox の転送役のロールからだけ、既定のイベントバスで受け取る。
+  SandboxBusPolicy:
+    Type: AWS::Events::EventBusPolicy
+    Properties:
+      EventBusName: default
+      StatementId: AllowSandboxForwarder
+      Statement:
+        Effect: Allow
+        Principal:
+          AWS: !Sub
+            - arn:${AWS::Partition}:iam::${SandboxId}:root
+            - SandboxId: !ImportValue aws-platform-sandbox-account-id
+        Action: events:PutEvents
+        Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default
+        Condition:
+          ArnEquals:
+            aws:PrincipalArn: !Sub
+              - arn:${AWS::Partition}:iam::${SandboxId}:role/org-guard-event-forwarder
+              - SandboxId: !ImportValue aws-platform-sandbox-account-id
+
+  StartRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: org-guard-start
+      Description: Lets EventBridge start the freeze and stop state machines
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource:
+                  - !Ref FreezeStateMachine
+                  - !Ref StopStateMachine
+
+  AlarmRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: org-guard-sandbox-alarm
+      Description: sandbox の急増のアラームで凍結を始める
+      EventPattern:
+        account:
+          - !ImportValue aws-platform-sandbox-account-id
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        detail:
+          alarmName:
+            - prefix: org-guard-
+          state:
+            value:
+              - ALARM
+      Targets:
+        - Id: freeze
+          Arn: !Ref FreezeStateMachine
+          RoleArn: !GetAtt StartRole.Arn
+          InputTransformer:
+            InputPathsMap:
+              alarm: $.detail.alarmName
+              reason: $.detail.state.reason
+              time: $.time
+            InputTemplate: '{"alarm": <alarm>, "reason": <reason>, "time": <time>}'
+
+  AttachedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: org-guard-quarantine-attached
+      Description: 凍結用の SCP が sandbox に付いたら、API を消し、関数を止める
+      EventPattern:
+        account:
+          - !Ref AWS::AccountId
+        source:
+          - aws.organizations
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - organizations.amazonaws.com
+          eventName:
+            - AttachPolicy
+          errorCode:
+            - exists: false
+          requestParameters:
+            policyId:
+              - !ImportValue aws-platform-quarantine-policy-id
+            # 人が OU に付けたときも止める。
+            targetId:
+              - !ImportValue aws-platform-sandbox-account-id
+              - !ImportValue aws-platform-sandbox-ou-id
+      Targets:
+        - Id: stop
+          Arn: !Ref StopStateMachine
+          RoleArn: !GetAtt StartRole.Arn
+
+  # どちらかの状態マシンが失敗したら知らせる。2 段目が失敗しても、1 段目の拒否は残る。
+  FailureRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: org-guard-freeze-failed
+      Description: 凍結・停止の失敗を知らせる
+      EventPattern:
+        source:
+          - aws.states
+        detail-type:
+          - Step Functions Execution Status Change
+        detail:
+          status:
+            - FAILED
+            - TIMED_OUT
+            - ABORTED
+          stateMachineArn:
+            - !Ref FreezeStateMachine
+            - !Ref StopStateMachine
+      Targets:
+        - Id: notify
+          Arn: !Ref Topic
+          InputTransformer:
+            InputPathsMap:
+              machine: $.detail.stateMachineArn
+              status: $.detail.status
+              time: $.time
+            InputTemplate: '"凍結の仕組みが失敗しました。管理アカウントで手動の凍結と停止を行ってください。 <machine> <status> <time>"'
+
+Outputs:
+  FreezeStateMachineArn:
+    Description: 1 段目（SCP を付ける）
+    Value: !Ref FreezeStateMachine
+  StopStateMachineArn:
+    Description: 2 段目（API を消し、関数を止める）
+    Value: !Ref StopStateMachine

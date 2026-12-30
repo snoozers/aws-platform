@@ -1,0 +1,58 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  凍結用の SCP が付いたという合図を、東京のイベントバスに転送する。スタック名は aws-platform-org-freeze-forwarder。
+  管理アカウントのバージニア北部（us-east-1）に置く（Organizations の CloudTrail のイベントは、ここにしか出ない）。
+
+Parameters:
+  QuarantinePolicyId:
+    Type: String
+    AllowedPattern: ^p-[0-9a-zA-Z_]{8,128}$
+    Description: 凍結用の SCP の ID（スタック aws-platform-org-policies の出力 QuarantinePolicyId）
+
+Resources:
+  ForwardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: org-guard-organizations-forwarder
+      Description: Forwards the quarantine event to the Tokyo event bus
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: forward
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub arn:${AWS::Partition}:events:ap-northeast-1:${AWS::AccountId}:event-bus/default
+
+  ForwardRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: org-guard-forward-quarantine
+      Description: 凍結用の SCP が付いたことを東京に知らせる
+      EventPattern:
+        source:
+          - aws.organizations
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - organizations.amazonaws.com
+          eventName:
+            - AttachPolicy
+          requestParameters:
+            policyId:
+              - !Ref QuarantinePolicyId
+      Targets:
+        - Id: tokyo
+          Arn: !Sub arn:${AWS::Partition}:events:ap-northeast-1:${AWS::AccountId}:event-bus/default
+          RoleArn: !GetAtt ForwardRole.Arn

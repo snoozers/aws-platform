@@ -1,0 +1,235 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  sandbox の見張り（急増のアラーム）と、凍結のときに使う停止役のロール。スタック名は aws-platform-sandbox-guard。sandbox の東京に置く。
+  org-guard-* という名前のものは、SCP（org/policies.yaml）で owner だけが変えられる。
+
+Parameters:
+  ManagementAccountId:
+    Type: String
+    AllowedPattern: ^\d{12}$
+    Description: 管理アカウントの ID
+  # しきい値は、いくつかの環境を並列に検証しても、まず届かない見込みの値（docs/sandbox-environments.md）。誤って凍結したら、実際の使用量を見て直す。
+  ConcurrentExecutionsThreshold:
+    Type: Number
+    Default: 8
+    Description: >-
+      アカウント全体の Lambda の同時実行数。この値以上が 5 分続いたら凍結する。
+      アカウントの上限（新しいアカウントでは 10 のことがある）より小さくする
+  DurationThresholdMs:
+    Type: Number
+    Default: 1200000
+    Description: アカウント全体の Lambda の実行時間の合計（5 分間、ミリ秒）。既定の 1,200,000 は、平均 4 個が動き続けた量
+  LogBytesThreshold:
+    Type: Number
+    Default: 200000000
+    Description: アカウント全体の CloudWatch Logs への書き込み量（5 分間、バイト）
+
+  ApiRequestsThreshold:
+    Type: Number
+    Default: 10000
+    Description: アカウント全体の API Gateway（HTTP API）へのリクエスト数（5 分間）
+  ApiBytesThreshold:
+    Type: Number
+    Default: 300000000
+    Description: アカウント全体の API Gateway（HTTP API）が処理したデータ量（5 分間、バイト）
+  ApiMessagesThreshold:
+    Type: Number
+    Default: 1000
+    Description: >-
+      アカウント全体の API Gateway（WebSocket API）のメッセージ数（5 分間）。
+      WebSocket API には通信量の指標がなく、1 件は最大 128 KB なので、小さめにする
+  ApiConnectionsThreshold:
+    Type: Number
+    Default: 300
+    Description: アカウント全体の API Gateway（WebSocket API）の新しい接続の数（5 分間）。つないでいる時間にも費用がかかる
+
+Resources:
+  # 次元を付けない指標は、アカウント全体（このリージョン）の合計になる。どれも指標がなければ正常とみなす。
+  ConcurrencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: org-guard-lambda-concurrency
+      AlarmDescription: Lambda の同時実行が多すぎる。管理アカウントが sandbox を凍結する
+      Namespace: AWS/Lambda
+      MetricName: ConcurrentExecutions
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: !Ref ConcurrentExecutionsThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # 実行時間は、関数が終わったときに記録される（最長 15 分遅れる）。長く動き続ける関数は、同時実行のアラームで見る。
+  DurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: org-guard-lambda-duration
+      AlarmDescription: Lambda の合計実行時間が長すぎる。管理アカウントが sandbox を凍結する
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DurationThresholdMs
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  LogBytesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: org-guard-log-bytes
+      AlarmDescription: ログの書き込みが多すぎる。管理アカウントが sandbox を凍結する
+      Namespace: AWS/Logs
+      MetricName: IncomingBytes
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref LogBytesThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # API Gateway には、アカウント全体の合計の指標がない。Metrics Insights の式で、すべての API を合計する。
+  # あとから作られた API も自動で入る。SCHEMA に ApiId だけを書くと、ステージごとの同じ値を二重に数えない。
+  # 関数を通らずに外部へ中継する API は、上の 3 つのアラームでは気づけないので、ここで見る。
+  ApiRequestsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: org-guard-api-requests
+      AlarmDescription: HTTP API へのリクエストが多すぎる。管理アカウントが sandbox を凍結する
+      Metrics:
+        - Id: total
+          Expression: SELECT SUM(Count) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref ApiRequestsThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ApiBytesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: org-guard-api-bytes
+      AlarmDescription: HTTP API の通信量が多すぎる。管理アカウントが sandbox を凍結する
+      Metrics:
+        - Id: total
+          Expression: SELECT SUM(DataProcessed) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref ApiBytesThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ApiMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: org-guard-api-messages
+      AlarmDescription: WebSocket API のメッセージが多すぎる。管理アカウントが sandbox を凍結する
+      Metrics:
+        - Id: total
+          Expression: SELECT SUM(MessageCount) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref ApiMessagesThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ConnectCount は「$connect の統合に送られた数」という説明なので、$connect の統合がない API では出ない可能性がある（未検証）。
+  ApiConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: org-guard-api-connections
+      AlarmDescription: WebSocket API の接続が多すぎる。管理アカウントが sandbox を凍結する
+      Metrics:
+        - Id: total
+          Expression: SELECT SUM(ConnectCount) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref ApiConnectionsThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ForwarderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: org-guard-event-forwarder
+      Description: Forwards org-guard alarms to the management account
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: forward
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${ManagementAccountId}:event-bus/default
+
+  AlarmRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: org-guard-forward-alarm
+      Description: 急増のアラームを管理アカウントに知らせる
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        detail:
+          alarmName:
+            - prefix: org-guard-
+          state:
+            value:
+              - ALARM
+      Targets:
+        - Id: management
+          Arn: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${ManagementAccountId}:event-bus/default
+          RoleArn: !GetAtt ForwarderRole.Arn
+
+  # 管理アカウントの停止の状態マシンだけが引き受ける。凍結用の SCP の例外になっている。
+  # プリンシパルをロールの ARN で直接書くと、相手のロールを作り直したときに信頼が切れるので、条件で絞る。
+  StopperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: org-guard-stopper
+      Description: Deletes HTTP and WebSocket APIs and stops Lambda functions when the account is frozen
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${ManagementAccountId}:root
+            Action: sts:AssumeRole
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub arn:${AWS::Partition}:iam::${ManagementAccountId}:role/org-guard-stop
+      Policies:
+        - PolicyName: stop
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: apigateway:GET
+                Resource: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis
+              - Effect: Allow
+                Action: apigateway:DELETE
+                Resource: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*
+              - Effect: Allow
+                Action: lambda:ListFunctions
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - lambda:DeleteFunction
+                  - lambda:PutFunctionConcurrency
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:*

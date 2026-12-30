@@ -1,0 +1,32 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  組織のメンバーアカウント。スタック名は aws-platform-org-accounts。管理アカウントの東京に置く。
+  コンソールで作ったアカウントを、リソースのインポートで取り込む（新しく作るためのものではない）。
+  名前とメールアドレスは CloudFormation からは変えられない。変えようとすると、更新もロールバックも失敗する。
+
+Parameters:
+  SandboxAccountName:
+    Type: String
+    Description: sandbox アカウントの名前（コンソールに出ているものと同じ）
+  SandboxAccountEmail:
+    Type: String
+    Description: sandbox アカウントのメールアドレス（コンソールに出ているものと同じ）
+
+Resources:
+  # スタックを消しても、アカウントは閉鎖しない。
+  SandboxAccount:
+    Type: AWS::Organizations::Account
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AccountName: !Ref SandboxAccountName
+      Email: !Ref SandboxAccountEmail
+      ParentIds:
+        - !ImportValue aws-platform-sandbox-ou-id
+
+Outputs:
+  SandboxAccountId:
+    Description: sandbox アカウントの ID
+    Value: !Ref SandboxAccount
+    Export:
+      Name: aws-platform-sandbox-account-id

@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  sandbox と本番の両方に置く、アプリに依らない部品（GitHub の OIDC プロバイダ、Access Analyzer、変更セットを作るだけのロール）。
+  スタック名は aws-platform-account-shared。東京に置く。
+  S3 のアカウント単位の公開ブロックは CloudFormation で設定できないので、手順書のコマンドで設定する。
+
+Parameters:
+  PlannerSubjects:
+    Type: CommaDelimitedList
+    Description: >-
+      cfn-planner を使える GitHub の OIDC の sub（カンマ区切り、完全一致）。既定ブランチの分だけを書く。
+      例 repo:OWNER/REPO:ref:refs/heads/main。新しいリポジトリでは repo:OWNER@ID/REPO@ID:ref:refs/heads/main の形になる
+
+  KnownGitHubRoleNames:
+    Type: CommaDelimitedList
+    Default: role/cfn-planner,role/github-actions-
+    Description: Access Analyzer で「想定どおり」として扱う、GitHub Actions 用のロールの ARN に含まれる文字（カンマ区切り）。本番では、使っているロールの名前を完全な形で並べる（監査用のロールも忘れない）
+
+Resources:
+  # アカウントに 1 つだけ。消すと、GitHub Actions が AWS に入れなくなる。
+  # thumbprint は書かない（GitHub については、AWS が自分の信頼する認証局で確かめる）。
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  # アカウント単位のものは 1 リージョンに 1 つしか作れない。すでにあるアカウントでは、古いものを消してから作る。
+  # アーカイブするのは、GitHub Actions が使うと分かっているロールだけ。公開になっていれば、アーカイブせずに残る。
+  # アカウントの外から使えるリソースを見つける。外部アクセスの検出は無料（未使用アクセスの検出は有料なので使わない）。
+  AccessAnalyzer:
+    Type: AWS::AccessAnalyzer::Analyzer
+    Properties:
+      AnalyzerName: aws-platform-external-access
+      Type: ACCOUNT
+      ArchiveRules:
+        - RuleName: known-github-actions-roles
+          Filter:
+            - Property: resource
+              Contains: !Ref KnownGitHubRoleNames
+            - Property: principal.Federated
+              Contains:
+                - token.actions.githubusercontent.com
+            - Property: isPublic
+              Eq:
+                - "false"
+
+  # 変更セットを作り、中身を読むだけのロール。実行は人がコンソールで行う。
+  # iam:PassRole を持たないので、スタックにサービスロールを付けて権限を広げることもできない。
+  CfnPlannerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cfn-planner
+      Description: Creates change sets for people to review. Cannot execute them
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref PlannerSubjects
+      Policies:
+        - PolicyName: plan
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ChangeSets
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DescribeEvents
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStacks
+                  - cloudformation:GetTemplate
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/*
+              # タグ付きの変更セットを作るとき、スタックと変更セットの両方に対して確かめられる。
+              - Sid: Tags
+                Effect: Allow
+                Action:
+                  - cloudformation:TagResource
+                  - cloudformation:UntagResource
+                Resource:
+                  - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/*
+                  - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/*
+              - Sid: Templates
+                Effect: Allow
+                Action:
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:ValidateTemplate
+                Resource: "*"
+              # この基盤のスタックは、人がテンプレートから変更セットを作る。
+              - Sid: NotThePlatformItself
+                Effect: Deny
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/aws-platform-*
+
+Outputs:
+  GitHubOidcProviderArn:
+    Description: GitHub の OIDC プロバイダの ARN
+    Value: !Ref GitHubOidcProvider
+    Export:
+      Name: aws-platform-github-oidc-provider-arn
+  CfnPlannerRoleArn:
+    Description: 変更セットを作るロールの ARN
+    Value: !GetAtt CfnPlannerRole.Arn

@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  アカウント全体の操作を記録する CloudTrail の証跡（全リージョン、管理イベントだけ）と、記録を置く S3 バケット。
+  スタック名は account-baseline-cloudtrail。人が変更セットを見てデプロイする（docs/deploy.md）。
+  証跡を止める・消す権限をほかの IAM ロールに持たせないため、このスタックを扱える作業用ロールは作らない。
+
+Parameters:
+  TrailName:
+    Type: String
+    Default: account-baseline-trail
+    Description: 証跡の名前（バケットポリシーの aws:SourceArn にも使う）
+  RetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 90
+    Description: 記録を残す日数。これを過ぎた記録は削除する（直近 90 日の管理イベントは、証跡とは別にイベント履歴でも見られる）
+  NoncurrentRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: 上書き・削除された記録の古いバージョンを残す日数
+
+Resources:
+  # 記録の置き場所。公開ブロック・ACL の無効化・SSE-S3 の暗号化・バージョニングを有効にする。
+  # スタックを消しても記録は残す（消すときは手で空にしてから消す）。
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub account-baseline-cloudtrail-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # SSE-S3。カスタマー管理の KMS キーは月 1 USD とリクエストの料金がかかるので使わない（.checkov.yaml の CKV_AWS_35）。
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # 記録の上書き・削除に備える。古いバージョンはライフサイクルで消す。
+      VersioningConfiguration:
+        Status: Enabled
+      # Glacier などへの移行はしない。記録は小さなファイルが多く、移行のリクエストの料金のほうが保存の節約より高い。
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-trail-logs
+            Status: Enabled
+            ExpirationInDays: !Ref RetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          # 期限切れで古いバージョンが消えたあとに残る削除マーカーを掃除する（ExpirationInDays と同じルールには書けない）。
+          - Id: remove-expired-delete-markers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+
+  # CloudTrail からの書き込みは、この証跡からのときだけ許す（aws:SourceArn）。HTTPS 以外のアクセスは拒否する。
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub ${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt TrailBucket.Arn
+              - !Sub ${TrailBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # 全リージョンの管理イベント（読み取りと書き込み）を記録する。データイベント・Insights は使わない（料金がかかる）。
+  # アカウントで最初の証跡なので、管理イベントの記録は無料（S3 の保存とリクエストの料金だけかかる）。
+  # CloudWatch Logs・SNS には送らない（費用を抑えるため。記録を見るのは調べるときだけ）。
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Ref TrailName
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+
+Outputs:
+  TrailArn:
+    Description: 証跡の ARN
+    Value: !GetAtt Trail.Arn
+  TrailBucketName:
+    Description: 記録を置く S3 バケットの名前
+    Value: !Ref TrailBucket

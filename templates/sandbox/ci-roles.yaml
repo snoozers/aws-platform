@@ -1,0 +1,67 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  sandbox で GitHub Actions が使うロール（検証用と掃除用）。スタック名は aws-platform-sandbox-ci-roles。sandbox の東京に置く。
+  先に aws-platform-account-shared（OIDC プロバイダ）を作っておく。本番には置かない。
+
+Parameters:
+  VerifySubjects:
+    Type: CommaDelimitedList
+    Description: >-
+      検証用ロールを使える GitHub の OIDC の sub（カンマ区切り、完全一致）。
+      例 repo:OWNER/REPO:pull_request。新しいリポジトリでは repo:OWNER@ID/REPO@ID:pull_request の形になる
+  CleanerSubject:
+    Type: String
+    Description: 掃除用ロールを使える sub（1 つ、完全一致）。このリポジトリの既定ブランチだけにする
+
+Resources:
+  # 検証用ロールは、すべてのプロジェクトのすべての PR が同時に使う。環境は名前で分ける（docs/sandbox-environments.md）。
+  # どちらのロールも管理者の権限にする。検証は「権限のスタックを作る・わざと失敗させる・全部消す」ので、
+  # 触るリソースを前もって決められない。上限は SCP（org/policies.yaml）がかける。sandbox には、実データも本物の秘密も置かない。
+  VerifyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-actions-sandbox-verify
+      Description: Verifies pull requests in the sandbox account. Limited by the SCPs
+      MaxSessionDuration: 7200
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !ImportValue aws-platform-github-oidc-provider-arn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref VerifySubjects
+
+  # 共通の部品（org-guard-*、このロール自身、OIDC プロバイダ、aws-platform-* のスタック）は、SCP で消せない。
+  CleanerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-actions-sandbox-cleaner
+      Description: Removes expired environments and leftovers in the sandbox account. Limited by the SCPs
+      MaxSessionDuration: 7200
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !ImportValue aws-platform-github-oidc-provider-arn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref CleanerSubject
+
+Outputs:
+  VerifyRoleArn:
+    Description: 検証用ロールの ARN
+    Value: !GetAtt VerifyRole.Arn
+  CleanerRoleArn:
+    Description: 掃除用ロールの ARN
+    Value: !GetAtt CleanerRole.Arn

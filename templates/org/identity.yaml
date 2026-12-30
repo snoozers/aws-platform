@@ -1,0 +1,195 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  IAM Identity Center の許可セットと割り当て。スタック名は aws-platform-org-identity。
+  Identity Center を有効にしたリージョン（東京）の管理アカウントに置く。ユーザー（owner と ai-agent）は、段階 1 で人がコンソールで作る。
+  許可セットの名前は SCP の例外（org/policies.yaml）に使うので、変えるときは両方を直す。
+
+Parameters:
+  InstanceArn:
+    Type: String
+    AllowedPattern: ^arn:aws:sso:::instance/(sso)?ins-[a-zA-Z0-9.-]{16}$
+    Description: Identity Center のインスタンスの ARN
+  OwnerUserId:
+    Type: String
+    Description: 人（owner）のユーザー ID（Identity Center のユーザーの画面にある）
+  AiAgentUserId:
+    Type: String
+    Description: AI（ai-agent）のユーザー ID
+  AssignSandboxAi:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Description: AI に sandbox の権限（SandboxAI）を割り当てるか。拒否テストと凍結の訓練が終わるまでは false
+
+Conditions:
+  AiAssigned: !Equals [!Ref AssignSandboxAi, "true"]
+
+Resources:
+  OwnerAdmin:
+    Type: AWS::SSO::PermissionSet
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      Name: OwnerAdmin
+      Description: Owner, management and sandbox accounts
+      SessionDuration: PT1H
+      ManagedPolicies:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+
+  # 本番で変更セットを実行し、SSM の秘密を登録するときに使う。割り当ては、本番を組織に入れるとき（段階 3）に足す。
+  ProdAdmin:
+    Type: AWS::SSO::PermissionSet
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      Name: ProdAdmin
+      Description: Owner, production account
+      SessionDuration: PT1H
+      ManagedPolicies:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+
+  # 上限は SCP（org/policies.yaml）。
+  SandboxAi:
+    Type: AWS::SSO::PermissionSet
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      Name: SandboxAI
+      Description: AI agent, sandbox account. Limited by the SCPs of the sandbox OU
+      SessionDuration: PT12H
+      ManagedPolicies:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+
+  # AI が本番で見てよいもの: 設定、スタックのイベント、ドリフト、最終アクセス情報。
+  # データの中身（SSM の値、S3 のオブジェクト、ログの本文）は、許可に入れず、さらに拒否も書く。割り当ては段階 3 で足す。
+  # ドリフト検出は、呼び出した側の権限で各リソースを読む。スタックに新しい種類のリソースが増えたら、読み取りを足す。
+  ProdViewer:
+    Type: AWS::SSO::PermissionSet
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      Name: ProdViewer
+      Description: AI agent, production account. Settings only, no data
+      SessionDuration: PT1H
+      InlinePolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Stacks
+            Effect: Allow
+            Action:
+              - cloudformation:Describe*
+              - cloudformation:DetectStackDrift
+              - cloudformation:DetectStackResourceDrift
+              - cloudformation:GetTemplate
+              - cloudformation:GetTemplateSummary
+              - cloudformation:List*
+            Resource: "*"
+          # レポートの作成は書き込み扱いだが、リソースは変わらない。
+          - Sid: Iam
+            Effect: Allow
+            Action:
+              - iam:Get*
+              - iam:List*
+              - iam:GenerateServiceLastAccessedDetails
+            Resource: "*"
+          - Sid: Settings
+            Effect: Allow
+            Action:
+              - access-analyzer:GetAnalyzer
+              - access-analyzer:GetFinding*
+              - access-analyzer:ListAnalyzers
+              - access-analyzer:ListArchiveRules
+              - access-analyzer:ListFindings*
+              - access-analyzer:ValidatePolicy
+              - apigateway:GET
+              - cloudtrail:DescribeTrails
+              - cloudtrail:GetEventConfiguration
+              - cloudtrail:GetEventSelectors
+              - cloudtrail:GetInsightSelectors
+              - cloudtrail:GetTrail
+              - cloudtrail:GetTrailStatus
+              - cloudtrail:ListTags
+              - cloudtrail:ListTrails
+              - cloudwatch:DescribeAlarms
+              - cloudwatch:GetMetricData
+              - cloudwatch:GetMetricStatistics
+              - cloudwatch:ListMetrics
+              - cloudwatch:ListTagsForResource
+              - lambda:GetFunction*
+              - lambda:GetPolicy
+              - lambda:GetRuntimeManagementConfig
+              - lambda:ListFunctions
+              - lambda:ListFunctionUrlConfigs
+              - lambda:ListTags
+              - logs:DescribeIndexPolicies
+              - logs:DescribeLogGroups
+              - logs:DescribeResourcePolicies
+              - logs:GetDataProtectionPolicy
+              - logs:ListTagsForResource
+              - s3:GetAccelerateConfiguration
+              - s3:GetAccountPublicAccessBlock
+              - s3:GetAnalyticsConfiguration
+              - s3:GetBucket*
+              - s3:GetEncryptionConfiguration
+              - s3:GetIntelligentTieringConfiguration
+              - s3:GetInventoryConfiguration
+              - s3:GetLifecycleConfiguration
+              - s3:GetMetricsConfiguration
+              - s3:GetReplicationConfiguration
+              - s3:ListAllMyBuckets
+              - s3:ListTagsForResource
+              - sns:GetDataProtectionPolicy
+              - sns:GetSubscriptionAttributes
+              - sns:GetTopicAttributes
+              - sns:ListSubscriptionsByTopic
+              - sns:ListTagsForResource
+              - sns:ListTopics
+            Resource: "*"
+          # ドリフト検出の s3:ListBucket はバケットの設定の読み取りに要るが、オブジェクトの名前も見える。
+          # 名前に秘密を入れない前提で許す（中身は下で拒否）。
+          - Sid: BucketNames
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: "*"
+          - Sid: NoData
+            Effect: Deny
+            Action:
+              - ssm:GetParameter*
+              - s3:GetObject*
+              - logs:FilterLogEvents
+              - logs:GetLogEvents
+              - logs:GetLogRecord
+              - logs:GetQueryResults
+              - logs:StartLiveTail
+              - logs:StartQuery
+              - logs:Unmask
+              - secretsmanager:GetSecretValue
+              - secretsmanager:BatchGetSecretValue
+              - kms:Decrypt
+            Resource: "*"
+
+  OwnerInManagement:
+    Type: AWS::SSO::Assignment
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      PermissionSetArn: !GetAtt OwnerAdmin.PermissionSetArn
+      PrincipalType: USER
+      PrincipalId: !Ref OwnerUserId
+      TargetType: AWS_ACCOUNT
+      TargetId: !Ref AWS::AccountId
+
+  OwnerInSandbox:
+    Type: AWS::SSO::Assignment
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      PermissionSetArn: !GetAtt OwnerAdmin.PermissionSetArn
+      PrincipalType: USER
+      PrincipalId: !Ref OwnerUserId
+      TargetType: AWS_ACCOUNT
+      TargetId: !ImportValue aws-platform-sandbox-account-id
+
+  AiInSandbox:
+    Type: AWS::SSO::Assignment
+    Condition: AiAssigned
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      PermissionSetArn: !GetAtt SandboxAi.PermissionSetArn
+      PrincipalType: USER
+      PrincipalId: !Ref AiAgentUserId
+      TargetType: AWS_ACCOUNT
+      TargetId: !ImportValue aws-platform-sandbox-account-id

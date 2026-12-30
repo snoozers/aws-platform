@@ -1,0 +1,113 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  sandbox の月の予算と、超えたときに凍結用の SCP を付けるアクション。スタック名は aws-platform-org-budget。管理アカウントの東京に置く。
+  自前の仕組み（org/freeze.yaml）を通らない、最後の砦。請求データの更新を待つので、気づくまで半日〜1 日かかる。
+  アクション付きの予算は 2 つまで無料。ここで 1 つ使う。
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: 予算の通知を受け取るメールアドレス
+  ActualLimitUsd:
+    Type: Number
+    Default: 10
+    Description: 月の実績がこの額（USD）に届いたら凍結する
+  ForecastLimitUsd:
+    Type: Number
+    Default: 20
+    Description: 月の予測がこの額（USD）に届いたら凍結する（予測には約 5 週間の利用履歴が要る）
+
+Resources:
+  # クレジットと返金を差し引かない額で見る。無料のクレジットがある間も、使いすぎに気づくため。
+  SandboxBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: aws-platform-sandbox
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref ActualLimitUsd
+          Unit: USD
+        CostFilters:
+          LinkedAccount:
+            - !ImportValue aws-platform-sandbox-account-id
+        CostTypes:
+          IncludeCredit: false
+          IncludeRefund: false
+
+  # 信頼と権限は、Budgets の文書「Allow AWS Budgets to apply IAM policies and SCPs」から、凍結用の SCP の分だけに絞ったもの。
+  # DetachPolicy は、Budgets の画面でアクションを取り消す（凍結を解く）ときに使う。
+  BudgetActionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: org-guard-budget-action
+      Description: Lets AWS Budgets attach the quarantine SCP to the sandbox account
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: budgets.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:budgets::${AWS::AccountId}:budget/*
+      Policies:
+        - PolicyName: quarantine
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - organizations:AttachPolicy
+                  - organizations:DetachPolicy
+                Resource:
+                  - !Sub
+                    - arn:${AWS::Partition}:organizations::${AWS::AccountId}:policy/o-*/service_control_policy/${PolicyId}
+                    - PolicyId: !ImportValue aws-platform-quarantine-policy-id
+                  - !Sub
+                    - arn:${AWS::Partition}:organizations::${AWS::AccountId}:account/o-*/${SandboxId}
+                    - SandboxId: !ImportValue aws-platform-sandbox-account-id
+
+  ActualAction:
+    Type: AWS::Budgets::BudgetsAction
+    Properties:
+      BudgetName: !Ref SandboxBudget
+      NotificationType: ACTUAL
+      ActionThreshold:
+        Type: ABSOLUTE_VALUE
+        Value: !Ref ActualLimitUsd
+      ActionType: APPLY_SCP_POLICY
+      ApprovalModel: AUTOMATIC
+      ExecutionRoleArn: !GetAtt BudgetActionRole.Arn
+      Definition:
+        ScpActionDefinition:
+          PolicyId: !ImportValue aws-platform-quarantine-policy-id
+          TargetIds:
+            - !ImportValue aws-platform-sandbox-account-id
+      Subscribers:
+        - Type: EMAIL
+          Address: !Ref NotificationEmail
+
+  ForecastAction:
+    Type: AWS::Budgets::BudgetsAction
+    Properties:
+      BudgetName: !Ref SandboxBudget
+      NotificationType: FORECASTED
+      ActionThreshold:
+        Type: ABSOLUTE_VALUE
+        Value: !Ref ForecastLimitUsd
+      ActionType: APPLY_SCP_POLICY
+      ApprovalModel: AUTOMATIC
+      ExecutionRoleArn: !GetAtt BudgetActionRole.Arn
+      Definition:
+        ScpActionDefinition:
+          PolicyId: !ImportValue aws-platform-quarantine-policy-id
+          TargetIds:
+            - !ImportValue aws-platform-sandbox-account-id
+      Subscribers:
+        - Type: EMAIL
+          Address: !Ref NotificationEmail

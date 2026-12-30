@@ -1,0 +1,16 @@
+# checkov（IaC の検査）の設定。make lint と .github/workflows/ci.yml から使う。
+# 除外は「この構成では受け入れる」と判断したものだけ。理由を必ず書き、状況が変わったら外す。
+framework:
+  - cloudformation
+compact: true
+quiet: true
+skip-check:
+  # CKV_AWS_18 S3 バケットのアクセスログ: 証跡のバケットへのアクセスを記録するには、ログ用のバケットがもう一つ要る。
+  # 公開ブロック・HTTPS の強制・バージョニングで守り、バケットの設定の変更は証跡自身（管理イベント）に残る（templates/cloudtrail.yaml）。
+  - CKV_AWS_18
+  # CKV_AWS_35 証跡のカスタマー管理キー（SSE-KMS）での暗号化: キー代が月 1 USD とリクエストの料金がかかる。
+  # 保存時は SSE-S3 で暗号化している。
+  - CKV_AWS_35
+  # CKV_AWS_26 SNS トピックの暗号化: 凍結の通知（templates/org/freeze.yaml）は、アカウントの状態と時刻だけで秘密を含まない。
+  # EventBridge から送るにはカスタマー管理キー（月 1 USD）が要る。権限の設定を誤ると、凍結の失敗の知らせが届かなくなる。
+  - CKV_AWS_26

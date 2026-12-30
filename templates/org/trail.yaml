@@ -1,0 +1,131 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  組織のすべてのアカウントの操作を記録する証跡（全リージョン、管理イベントだけ）と、記録を置く S3 バケット。
+  スタック名は aws-platform-org-trail。管理アカウントの東京に置く。凍結の合図（org/freeze.yaml）もこの証跡に頼るので、最初に作る。
+  メンバーアカウントからは、証跡も記録も変えられない。
+
+Parameters:
+  OrganizationId:
+    Type: String
+    AllowedPattern: ^o-[a-z0-9]{10,32}$
+    Description: 組織の ID（o- で始まる）
+  TrailName:
+    Type: String
+    Default: aws-platform-org-trail
+    Description: 証跡の名前（バケットポリシーの aws:SourceArn にも使う）
+  RetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 90
+    Description: 記録を残す日数
+  NoncurrentRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: 上書き・削除された記録の古いバージョンを残す日数
+
+Resources:
+  # 設定の考え方は templates/cloudtrail.yaml のバケットと同じ（SSE-S3、公開ブロック、バージョニング、期限で削除、スタックを消しても残す）。
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub aws-platform-org-trail-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-trail-logs
+            Status: Enabled
+            ExpirationInDays: !Ref RetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentRetentionDays
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: remove-expired-delete-markers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+
+  # CloudTrail の文書「組織の証跡のバケットポリシー」の 3 文に、HTTPS 以外の拒否を足したもの。
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}
+          # 組織の証跡を、このアカウントだけの証跡に変えたときも書き込めるようにする。
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub ${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}
+          - Sid: AWSCloudTrailOrganizationWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub ${TrailBucket.Arn}/AWSLogs/${OrganizationId}/*
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt TrailBucket.Arn
+              - !Sub ${TrailBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # 先に、CloudTrail の信頼されたアクセスを組織で有効にしておく（手順書の段階 2）。
+  # 管理イベントの最初の写しは無料。データイベントと Insights は使わない。
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Ref TrailName
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsOrganizationTrail: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - ReadWriteType: All
+          IncludeManagementEvents: true
+
+Outputs:
+  TrailBucketName:
+    Description: 記録を置く S3 バケットの名前
+    Value: !Ref TrailBucket

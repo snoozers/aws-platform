@@ -1,0 +1,555 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  sandbox の OU にかける SCP・RCP と、凍結用の SCP。スタック名は aws-platform-org-policies。管理アカウントの東京に置く。
+  先に、組織で SCP と RCP を有効にしておく（docs/runbooks/stage2-1-deploy.md）。
+  ポリシーは IAM Access Analyzer の validate-policy を通していない（未検証）。適用の前に、手順書のとおり検証し、人が中身を見る。
+
+# 書くときの約束
+# - 1 つの SCP・RCP は 5,120 文字（空白を除く）までに収める。組織の文書では SCP の上限は 10,240 文字だが、
+#   CloudFormation の AWS::Organizations::Policy の文書は 5,120 文字のままなので、小さいほうに合わせる。
+# - 許可リストは「書いてない操作を全部拒否する」形（Deny と NotAction）にする。Allow で書くと、組織が自動で付ける
+#   FullAWSAccess を外す手作業が要り、外し忘れると許可リストが効かない。
+# - 例外にする人の役は OwnerAdmin（Identity Center の許可セット）と OrganizationAccountAccessRole（管理アカウントからの入口）。
+# - AWS のサービスリンクロールと、AWS のサービス自身（サービスプリンシパル）には SCP が効かない。
+
+Parameters:
+  OrganizationId:
+    Type: String
+    AllowedPattern: ^o-[a-z0-9]{10,32}$
+    Description: 組織の ID（o- で始まる）
+  GitHubOwner:
+    Type: String
+    AllowedPattern: ^[A-Za-z0-9-]+$
+    Description: sandbox に入ってよい GitHub のリポジトリの所有者の名前
+  GitHubOwnerId:
+    Type: String
+    AllowedPattern: ^[0-9]+$
+    Description: 同じ所有者の数字の ID（新しいリポジトリの OIDC の sub は「名前@ID」の形になる）
+
+Resources:
+  # ---- 使える操作とリージョンの上限 ----
+  # ここにない操作は、AI・CI・人・ルートの誰も使えない。足すときは、費用が青天井にならないか、
+  # 凍結したあとも動き続けないか（凍結で止めるのは Lambda の関数と、API Gateway の v2 の API だけ）を確かめる。
+  AllowedServices:
+    Type: AWS::Organizations::Policy
+    Properties:
+      Name: org-sandbox-allowed-services
+      Description: Allow list of actions and regions for the sandbox OU
+      Type: SERVICE_CONTROL_POLICY
+      TargetIds:
+        - !ImportValue aws-platform-sandbox-ou-id
+      Content:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyListedActions
+            Effect: Deny
+            NotAction:
+              # アプリ
+              - cloudformation:*
+              - apigateway:DELETE
+              - apigateway:GET
+              - apigateway:PATCH
+              - apigateway:POST
+              - apigateway:PUT
+              # TagResource / UntagResource は AWS の操作の一覧に無いが、HTTP API にタグを付けるときに要求される。
+              - apigateway:TagResource
+              - apigateway:UntagResource
+              # Lambda は関数の操作だけ。MicroVM・Web Functions・Managed Instances（EC2）・durable execution・
+              # プロビジョニングされた同時実行・関数 URL は入れない（凍結で止められないか、待機中も費用がかかる）。
+              - lambda:AddPermission
+              - lambda:AssociateRuntimeAlias
+              - lambda:CreateAlias
+              - lambda:CreateFunction
+              - lambda:DeleteAlias
+              - lambda:DeleteFunction
+              - lambda:DeleteFunctionConcurrency
+              - lambda:Get*
+              - lambda:InvokeFunction
+              - lambda:List*
+              - lambda:PublishVersion
+              - lambda:PutFunctionConcurrency
+              - lambda:PutRuntimeManagementConfig
+              - lambda:RemovePermission
+              - lambda:TagResource
+              - lambda:UntagResource
+              - lambda:UpdateAlias
+              - lambda:UpdateFunctionCode
+              - lambda:UpdateFunctionConfiguration
+              - cloudwatch:DeleteAlarms
+              - cloudwatch:DescribeAlarm*
+              - cloudwatch:DisableAlarmActions
+              - cloudwatch:EnableAlarmActions
+              - cloudwatch:GetMetricData
+              - cloudwatch:GetMetricStatistics
+              - cloudwatch:ListMetrics
+              - cloudwatch:ListTagsForResource
+              - cloudwatch:PutMetricAlarm
+              - cloudwatch:SetAlarmState
+              - cloudwatch:TagResource
+              - cloudwatch:UntagResource
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:DeleteLogGroup
+              - logs:DeleteLogStream
+              - logs:DeleteRetentionPolicy
+              - logs:Describe*
+              - logs:FilterLogEvents
+              - logs:Get*
+              - logs:List*
+              - logs:PutLogEvents
+              - logs:PutRetentionPolicy
+              - logs:StartQuery
+              - logs:StopQuery
+              - logs:TagResource
+              - logs:UntagResource
+              - sns:CreateTopic
+              - sns:DeleteTopic
+              - sns:Get*
+              - sns:List*
+              - sns:Publish
+              - sns:SetSubscriptionAttributes
+              - sns:SetTopicAttributes
+              - sns:Subscribe
+              - sns:TagResource
+              - sns:Unsubscribe
+              - sns:UntagResource
+              - s3:AbortMultipartUpload
+              - s3:CreateBucket
+              - s3:DeleteBucket*
+              - s3:DeleteObject*
+              - s3:Get*
+              - s3:List*
+              - s3:PutAccountPublicAccessBlock
+              - s3:PutBucket*
+              - s3:PutEncryptionConfiguration
+              - s3:PutLifecycleConfiguration
+              - s3:PutObject
+              - s3:PutObjectTagging
+              - s3:TagResource
+              - s3:UntagResource
+              # IAM はロールと管理ポリシーだけ。ユーザー・鍵・パスワード・SAML・ワークロード ID・権限の委任・
+              # 外部向けトークンの発行は入れない。OIDC プロバイダは人だけ（org-sandbox-identity の OwnerOnly）。
+              - iam:AttachRolePolicy
+              - iam:CreatePolicy*
+              - iam:CreateRole
+              - iam:CreateServiceLinkedRole
+              - iam:*OpenIDConnectProvider*
+              - iam:DeletePolicy*
+              - iam:DeleteRole*
+              - iam:DetachRolePolicy
+              - iam:GenerateServiceLastAccessedDetails
+              - iam:Get*
+              - iam:List*
+              - iam:PassRole
+              - iam:PutRolePermissionsBoundary
+              - iam:PutRolePolicy
+              - iam:SetDefaultPolicyVersion
+              - iam:Simulate*
+              - iam:TagPolicy
+              - iam:TagRole
+              - iam:UntagPolicy
+              - iam:UntagRole
+              - iam:UpdateAssumeRolePolicy
+              - iam:UpdateRole*
+              - sts:AssumeRole*
+              - sts:DecodeAuthorizationMessage
+              - sts:GetCallerIdentity
+              - sts:SetSourceIdentity
+              - sts:TagSession
+              # SSM は Parameter Store だけ（Automation はスクリプトを実行できる）。
+              - ssm:AddTagsToResource
+              - ssm:DeleteParameter*
+              - ssm:DescribeParameters
+              - ssm:GetParameter*
+              - ssm:LabelParameterVersion
+              - ssm:ListTagsForResource
+              - ssm:PutParameter
+              - ssm:RemoveTagsFromResource
+              - kms:CreateGrant
+              - kms:Decrypt
+              - kms:DescribeKey
+              - kms:Encrypt
+              - kms:GenerateDataKey*
+              - kms:ListAliases
+              # 検証
+              - access-analyzer:*
+              - cloudtrail:Describe*
+              - cloudtrail:Get*
+              - cloudtrail:List*
+              - cloudtrail:LookupEvents
+              - ec2:DescribeAccountAttributes
+              - ec2:DescribeRegions
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeSubnets
+              - ec2:DescribeVpcs
+              - servicequotas:Get*
+              - servicequotas:List*
+              - tag:*
+              # OIDC プロバイダと Access Analyzer を CloudFormation で作るときに呼ばれることがある。
+              - organizations:DescribeOrganization
+              - organizations:ListAWSServiceAccessForOrganization
+              - organizations:ListDelegatedAdministrators
+              - sso:ListInstances
+              # 見張り（変更できるのは人だけ。org-sandbox-identity の OwnerOnly）
+              - events:DeleteRule
+              - events:Describe*
+              - events:DisableRule
+              - events:EnableRule
+              - events:List*
+              - events:PutEvents
+              - events:PutRule
+              - events:PutTargets
+              - events:RemoveTargets
+              - events:TagResource
+              - events:UntagResource
+              # 人がコンソールで作業するため（OwnerOnly）
+              - cloudshell:*
+            Resource: "*"
+          # IAM・STS・Organizations はグローバルのエンドポイントがバージニア北部にある。S3 の 3 つはアカウント単位の操作。
+          - Sid: TokyoOnly
+            Effect: Deny
+            NotAction:
+              - iam:*
+              - sts:*
+              - organizations:Describe*
+              - organizations:List*
+              - s3:GetAccountPublicAccessBlock
+              - s3:ListAllMyBuckets
+              - s3:PutAccountPublicAccessBlock
+            Resource: "*"
+            Condition:
+              StringNotEquals:
+                aws:RequestedRegion: ap-northeast-1
+
+  # ---- 使える操作のうち、使い方を絞るもの ----
+  Guardrails:
+    Type: AWS::Organizations::Policy
+    DependsOn: AllowedServices # 組織のポリシーは同時に変更できないので、1 つずつ作る。
+    Properties:
+      Name: org-sandbox-guardrails
+      Description: Blocks external entry points and data that cannot be deleted in the sandbox OU
+      Type: SERVICE_CONTROL_POLICY
+      TargetIds:
+        - !ImportValue aws-platform-sandbox-ou-id
+      Content:
+        Version: "2012-10-17"
+        Statement:
+          # 関数を呼べるサービスは API Gateway と SNS だけ。外部のアカウントや、公開（*）への許可も拒否になる。
+          - Sid: NoExternalInvoke
+            Effect: Deny
+            Action: lambda:AddPermission
+            Resource: "*"
+            Condition:
+              StringNotEquals:
+                lambda:Principal:
+                  - apigateway.amazonaws.com
+                  - sns.amazonaws.com
+          # 許可リストに入れていないものも、許可リストを広げたときに一緒に開かないよう、名指しで拒否しておく。
+          - Sid: NeverAllowed
+            Effect: Deny
+            Action:
+              - lambda:AddLayerVersionPermission
+              - lambda:*FunctionUrlConfig
+              - lambda:*Microvm*
+              - lambda:*WebFunction*
+              - lambda:*CapacityProvider
+              - lambda:PutProvisionedConcurrencyConfig
+              - s3:PutBucketObjectLockConfiguration
+              - s3:PutObjectLegalHold
+              - s3:PutObjectRetention
+              - organizations:LeaveOrganization
+              - account:CloseAccount
+              - servicequotas:RequestServiceQuotaIncrease
+              # 独自の型・フック・スタックセット
+              - cloudformation:ActivateType
+              - cloudformation:DeactivateType
+              - cloudformation:DeregisterType
+              - cloudformation:PublishType
+              - cloudformation:RegisterType
+              - cloudformation:TestType
+              - cloudformation:SetTypeConfiguration
+              - cloudformation:*TypePolicy
+              - cloudformation:RegisterPublisher
+              - cloudformation:SetTypeDefaultVersion
+              - cloudformation:*StackSet
+              - cloudformation:*StackInstances
+              - cloudformation:*OrganizationsAccess
+            Resource: "*"
+          # v2 の API（/apis）だけを許す。REST API（v1）のキャッシュは時間課金で、消すまで費用がかかる。
+          - Sid: HttpApiOnly
+            Effect: Deny
+            Action:
+              - apigateway:DELETE
+              - apigateway:PATCH
+              - apigateway:POST
+              - apigateway:PUT
+            NotResource:
+              - arn:aws:apigateway:*::/apis
+              - arn:aws:apigateway:*::/apis/*
+              - arn:aws:apigateway:*::/tags/*
+          # SMS の送信はトピックの ARN を持たない。トピックへの送信だけを許す。
+          - Sid: NoSms
+            Effect: Deny
+            Action: sns:Publish
+            NotResource: arn:aws:sns:*:*:*
+          - Sid: NoSmsSubscription
+            Effect: Deny
+            Action: sns:Subscribe
+            Resource: "*"
+            Condition:
+              StringEquals:
+                sns:Protocol: sms
+          # KMS は、SSM の SecureString と、Lambda の環境変数の既定の暗号化を通したときだけ。
+          - Sid: KmsOnlyThroughServices
+            Effect: Deny
+            Action:
+              - kms:CreateGrant
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey*
+            Resource: "*"
+            Condition:
+              StringNotEquals:
+                kms:ViaService:
+                  - ssm.ap-northeast-1.amazonaws.com
+                  - lambda.ap-northeast-1.amazonaws.com
+
+  # ---- IAM と見張りの守り ----
+  Identity:
+    Type: AWS::Organizations::Policy
+    DependsOn: Guardrails
+    Properties:
+      Name: org-sandbox-identity
+      Description: Limits who can change IAM and protects the guards in the sandbox OU
+      Type: SERVICE_CONTROL_POLICY
+      TargetIds:
+        - !ImportValue aws-platform-sandbox-ou-id
+      Content:
+        Version: "2012-10-17"
+        Statement:
+          # 関数などから IAM を変えられないようにする。変えられるのは、AI、デプロイ用のロール、人だけ。
+          - Sid: IamWriteOnlyByDeployers
+            Effect: Deny
+            Action:
+              - iam:Add*
+              - iam:Attach*
+              - iam:Create*
+              - iam:Delete*
+              - iam:Detach*
+              - iam:PassRole
+              - iam:Put*
+              - iam:Remove*
+              - iam:Set*
+              - iam:Tag*
+              - iam:Untag*
+              - iam:Update*
+            Resource: "*"
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn:
+                  - arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_SandboxAI_*
+                  - arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_OwnerAdmin_*
+                  - arn:aws:iam::*:role/OrganizationAccountAccessRole
+                  - arn:aws:iam::*:role/github-actions-*
+          # 許可リストにも入れていないが、広げたときに一緒に開かないよう名指しで拒否しておく。
+          - Sid: NoLongLivedCredentials
+            Effect: Deny
+            Action:
+              - iam:CreateAccessKey
+              - iam:CreateLoginProfile
+              - iam:CreateSAMLProvider
+              - iam:CreateServiceSpecificCredential
+              - iam:CreateUser
+              - iam:*WorkloadIdentity*
+              - iam:*DelegationRequest
+              - iam:EnableOutboundWebIdentityFederation
+              - iam:Upload*
+            Resource: "*"
+          # サービスリンクロールには SCP が効かない。使うサービスの分だけ作れるようにする。
+          - Sid: NoOtherServiceLinkedRoles
+            Effect: Deny
+            Action: iam:CreateServiceLinkedRole
+            Resource: "*"
+            Condition:
+              StringNotEquals:
+                iam:AWSServiceName:
+                  - access-analyzer.amazonaws.com
+                  - ops.apigateway.amazonaws.com
+          # github-actions-* は IAM を変えられるので、関数や CloudFormation に渡して踏み台にできないようにする。
+          - Sid: DeployRolesAreNotPassable
+            Effect: Deny
+            Action: iam:PassRole
+            Resource: arn:aws:iam::*:role/github-actions-*
+          - Sid: DeployRolesAssumedOnlyByAi
+            Effect: Deny
+            Action: sts:AssumeRole
+            Resource: arn:aws:iam::*:role/github-actions-*
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn:
+                  - arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_SandboxAI_*
+          # 見張り・凍結・入口のロールと、それを置くスタックは、人だけが変えられる。
+          # AssumeRoleWithWebIdentity は、信頼ポリシーと RCP（GitHub の自分のリポジトリだけ）で絞っている。
+          - Sid: ProtectGuards
+            Effect: Deny
+            NotAction:
+              - cloudformation:Describe*
+              - cloudformation:Detect*
+              - cloudformation:Get*
+              - cloudformation:List*
+              - cloudwatch:Describe*
+              - cloudwatch:Get*
+              - cloudwatch:List*
+              - iam:Get*
+              - iam:List*
+              - sts:AssumeRoleWithWebIdentity
+            Resource:
+              - arn:aws:iam::*:role/org-guard-*
+              - arn:aws:iam::*:role/OrganizationAccountAccessRole
+              - arn:aws:iam::*:role/aws-reserved/*
+              - arn:aws:iam::*:role/github-actions-sandbox-verify
+              - arn:aws:iam::*:role/github-actions-sandbox-cleaner
+              - arn:aws:iam::*:role/cfn-planner
+              - arn:aws:cloudwatch:*:*:alarm:org-guard-*
+              - arn:aws:cloudformation:*:*:stack/aws-platform-*
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn:
+                  - arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_OwnerAdmin_*
+                  - arn:aws:iam::*:role/OrganizationAccountAccessRole
+          - Sid: OwnerOnly
+            Effect: Deny
+            Action:
+              - iam:AddClientIDToOpenIDConnectProvider
+              - iam:CreateOpenIDConnectProvider
+              - iam:DeleteOpenIDConnectProvider
+              - iam:RemoveClientIDFromOpenIDConnectProvider
+              - iam:TagOpenIDConnectProvider
+              - iam:UntagOpenIDConnectProvider
+              - iam:UpdateOpenIDConnectProvider*
+              - events:DeleteRule
+              - events:DisableRule
+              - events:EnableRule
+              - events:PutRule
+              - events:PutTargets
+              - events:RemoveTargets
+              - events:TagResource
+              - events:UntagResource
+              - access-analyzer:*Analyzer
+              - access-analyzer:*ArchiveRule
+              - access-analyzer:UpdateFindings
+              - s3:PutAccountPublicAccessBlock
+              - cloudshell:*
+            Resource: "*"
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn:
+                  - arn:aws:iam::*:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_OwnerAdmin_*
+                  - arn:aws:iam::*:role/OrganizationAccountAccessRole
+          # アラームの合図を管理アカウントに送るのは、転送役のロール（sandbox/guard.yaml）。ここを塞ぐと自動の凍結が動かない。
+          - Sid: EventsOnlyFromForwarder
+            Effect: Deny
+            Action: events:PutEvents
+            Resource: "*"
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn: arn:aws:iam::*:role/org-guard-event-forwarder
+
+  # ---- 凍結 ----
+  # ふだんはどこにも付けない（TargetIds を書かない）。付けるのは Budgets・Step Functions・人。
+  # 凍結している間は、このスタックを更新しない（凍結の解除や、付いている先のずれが起きうる）。
+  Quarantine:
+    Type: AWS::Organizations::Policy
+    DependsOn: Identity
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: org-quarantine
+      Description: Freezes an account. Only the stopper role and the management account entry role can act
+      Type: SERVICE_CONTROL_POLICY
+      Content:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: FreezeEverything
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              ArnNotLike:
+                aws:PrincipalArn:
+                  - arn:aws:iam::*:role/org-guard-stopper
+                  - arn:aws:iam::*:role/OrganizationAccountAccessRole
+
+  # ---- 外からの入口 ----
+  # RCP は、リソースの側にかかる上限。sandbox のロールやバケットを、組織の外から使えないようにする。
+  ResourceControl:
+    Type: AWS::Organizations::Policy
+    DependsOn: Quarantine
+    Properties:
+      Name: org-sandbox-resources
+      Description: Keeps sandbox resources inside the organization
+      Type: RESOURCE_CONTROL_POLICY
+      TargetIds:
+        - !ImportValue aws-platform-sandbox-ou-id
+      Content:
+        Version: "2012-10-17"
+        Statement:
+          # 署名のない（匿名の）リクエストには、どちらのキーも入らない。IfExists を付けると、その場合も拒否になる。
+          - Sid: OrgPrincipalsOnly
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - sts:AssumeRole
+              - s3:*
+              - sns:*
+              - logs:*
+            Resource: "*"
+            Condition:
+              StringNotEqualsIfExists:
+                aws:PrincipalOrgID: !Ref OrganizationId
+              BoolIfExists:
+                aws:PrincipalIsAWSService: "false"
+          # AWS のサービスを通した、組織の外のアカウントからの利用（confused deputy）。
+          # 発信元のアカウントが付かない呼び出し（AWS 自身の動作など）は止めない。
+          - Sid: OrgSourcesOnly
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:*
+              - sns:*
+            Resource: "*"
+            Condition:
+              StringNotEqualsIfExists:
+                aws:SourceOrgID: !Ref OrganizationId
+              "Null":
+                aws:SourceAccount: "false"
+              Bool:
+                aws:PrincipalIsAWSService: "true"
+          # Google・Facebook・Amazon・Cognito は、登録しなくても信頼ポリシーに書くだけで使える。
+          # GitHub の OIDC プロバイダ以外を全部拒否して、あとから増える組み込みの ID プロバイダも塞ぐ。
+          - Sid: GitHubWebIdentityOnly
+            Effect: Deny
+            Principal: "*"
+            Action: sts:AssumeRoleWithWebIdentity
+            Resource: "*"
+            Condition:
+              StringNotLike:
+                aws:FederatedProvider: arn:aws:iam::*:oidc-provider/token.actions.githubusercontent.com
+          # sub の形はリポジトリごとに 2 つある（2026-07-15 より後に作った・名前を変えたものは ID 入り）。
+          - Sid: GitHubOwnReposOnly
+            Effect: Deny
+            Principal: "*"
+            Action: sts:AssumeRoleWithWebIdentity
+            Resource: "*"
+            Condition:
+              StringNotLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${GitHubOwner}/*
+                  - !Sub repo:${GitHubOwner}@${GitHubOwnerId}/*
+
+Outputs:
+  QuarantinePolicyId:
+    Description: 凍結用の SCP の ID（p- で始まる）
+    Value: !Ref Quarantine
+    Export:
+      Name: aws-platform-quarantine-policy-id
