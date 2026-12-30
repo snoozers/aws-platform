@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   sandbox の OU にかける SCP・RCP と、凍結用の SCP。スタック名は aws-platform-org-policies。管理アカウントの東京に置く。
   先に、組織で SCP と RCP を有効にしておく（docs/runbooks/stage2-1-deploy.md）。
-  ポリシーは IAM Access Analyzer の validate-policy を通していない（未検証）。適用の前に、手順書のとおり検証し、人が中身を見る。
+  変えたときは、適用の前に、手順書のとおり IAM Access Analyzer の validate-policy で検証し、人が中身を見る。
 
 # 書くときの約束
 # - 1 つの SCP・RCP は 5,120 文字（空白を除く）までに収める。組織の文書では SCP の上限は 10,240 文字だが、
