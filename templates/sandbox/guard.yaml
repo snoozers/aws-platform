@@ -90,6 +90,7 @@ Resources:
 
   # API Gateway には、アカウント全体の合計の指標がない。Metrics Insights の式で、すべての API を合計する。
   # あとから作られた API も自動で入る。SCHEMA に ApiId だけを書くと、ステージごとの同じ値を二重に数えない。
+  # 指標の名前は二重引用符で囲む（Count は予約語なので、囲まないとアラームの作成が失敗する）。
   # 関数を通らずに外部へ中継する API は、上の 3 つのアラームでは気づけないので、ここで見る。
   ApiRequestsAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -98,7 +99,7 @@ Resources:
       AlarmDescription: HTTP API へのリクエストが多すぎる。管理アカウントが sandbox を凍結する
       Metrics:
         - Id: total
-          Expression: SELECT SUM(Count) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Expression: SELECT SUM("Count") FROM SCHEMA("AWS/ApiGateway", ApiId)
           Period: 300
           ReturnData: true
       EvaluationPeriods: 1
@@ -113,7 +114,7 @@ Resources:
       AlarmDescription: HTTP API の通信量が多すぎる。管理アカウントが sandbox を凍結する
       Metrics:
         - Id: total
-          Expression: SELECT SUM(DataProcessed) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Expression: SELECT SUM("DataProcessed") FROM SCHEMA("AWS/ApiGateway", ApiId)
           Period: 300
           ReturnData: true
       EvaluationPeriods: 1
@@ -128,7 +129,7 @@ Resources:
       AlarmDescription: WebSocket API のメッセージが多すぎる。管理アカウントが sandbox を凍結する
       Metrics:
         - Id: total
-          Expression: SELECT SUM(MessageCount) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Expression: SELECT SUM("MessageCount") FROM SCHEMA("AWS/ApiGateway", ApiId)
           Period: 300
           ReturnData: true
       EvaluationPeriods: 1
@@ -144,7 +145,7 @@ Resources:
       AlarmDescription: WebSocket API の接続が多すぎる。管理アカウントが sandbox を凍結する
       Metrics:
         - Id: total
-          Expression: SELECT SUM(ConnectCount) FROM SCHEMA("AWS/ApiGateway", ApiId)
+          Expression: SELECT SUM("ConnectCount") FROM SCHEMA("AWS/ApiGateway", ApiId)
           Period: 300
           ReturnData: true
       EvaluationPeriods: 1

@@ -50,9 +50,9 @@ API=$(aws apigatewayv2 create-api --name drill --protocol-type HTTP --target htt
 ```bash
 for i in $(seq 20); do curl -s -o /dev/null "$API/"; done; sleep 240
 aws cloudwatch get-metric-data --start-time "$(date -u -d '-15 min' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)" --query 'MetricDataResults[].[Id,Values]' --output json --metric-data-queries '[
-  {"Id":"requests","Period":300,"Expression":"SELECT SUM(Count) FROM SCHEMA(\"AWS/ApiGateway\", ApiId)"}]'
+  {"Id":"requests","Period":300,"Expression":"SELECT SUM(\"Count\") FROM SCHEMA(\"AWS/ApiGateway\", ApiId)"}]'
 aws cloudwatch get-metric-data --start-time "$(date -u -d '-15 min' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)" --query 'MetricDataResults[].[Id,Values]' --output json --metric-data-queries '[
-  {"Id":"bytes","Period":300,"Expression":"SELECT SUM(DataProcessed) FROM SCHEMA(\"AWS/ApiGateway\", ApiId)"}]'
+  {"Id":"bytes","Period":300,"Expression":"SELECT SUM(\"DataProcessed\") FROM SCHEMA(\"AWS/ApiGateway\", ApiId)"}]'
 ```
 
 **確かめる**: `requests` の合計が 20 以上（呼んだ回数）、`bytes` が 0 より大きい。空のままなら、アラームは働かない。記録して相談する（この式で数えられるかは【未検証】。文書の説明だけで、実際には試していない）。
