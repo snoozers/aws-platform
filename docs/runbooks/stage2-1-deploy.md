@@ -296,7 +296,7 @@ plan aws-platform-sandbox-ci-roles sandbox/ci-roles.yaml "VerifySubjects=repo:sn
 
 **確かめる**: IAM の「ID プロバイダ」に `token.actions.githubusercontent.com` が 1 つ、ロールに `cfn-planner`・`github-actions-sandbox-verify`・`github-actions-sandbox-cleaner` がある。
 
-**記録する**: Access Analyzer の検出結果（作ってから 30 分ほどで出そろう）に、`AWSReservedSSO_` で始まるロールが出るか【未検証】。出るなら、本番の監査にも出るので、段階 3 の前に扱いを決める。
+Access Analyzer の検出結果（作ってから 30 分ほどで出そろう）には、`AWSReservedSSO_` で始まるロール、`OrganizationAccountAccessRole`、`org-guard-stopper`（2-3 で作る）が出る。どれも想定内。`org-guard-stopper` のほかは本番の監査にも出るので、段階 3 の前に扱いを決める。
 
 ### 2-3. 見張りと停止役を置く
 

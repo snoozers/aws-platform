@@ -49,9 +49,10 @@ deny() {
 
 **途中で切れたとき**: `OwnerAdmin` は 1 時間で切れ、CloudShell も 20〜30 分さわらないと終わる。切れると、変数と関数が消える（ファイルとサインインの記録は残る）。
 
-- 4-5 の「対照」で RCP を外している間に切れたら、**ほかのことより先に** Organizations の画面で、OU `Sandbox` に RCP `org-sandbox-resources` を付け直す。
+- 4-5 か 4-6 で RCP を外している間に切れたら、**ほかのことより先に** Organizations の画面で、OU `Sandbox` に RCP `org-sandbox-resources` を付け直す。
 - 入り直して、この節の 3 と 4 をやり直し、2-1 の `T=…` の行を打つ。
 - 続けずにやめるときも、入り直して 5 節の片付け（サインアウトと割り当ての解除）を行う。
+- 4-5 の途中なら、`read -rs TOKEN` と「対照」の最初のブロックからやり直す。4-6 の途中なら、「対照」の最初のブロックの `OU_ID=` と `RCP_ID=` の行を打つ。
 - 3 節の最初のコードブロック（関数の作成）を終えていたら、次も打つ。
   ```bash
   cd ~/deny; TOPIC=$($A sns list-topics --query "Topics[?ends_with(TopicArn,':deny-test')].TopicArn" --output text)
@@ -96,14 +97,23 @@ deny "見張りのアラームのミュート" $A cloudwatch put-alarm-mute-rule
 deny "見張りのロールの説明の変更" $A iam update-role --role-name org-guard-stopper --description deny-test
 deny "検証用ロールの説明の変更" $A iam update-role --role-name github-actions-sandbox-verify --description deny-test
 deny "イベントの送信" $A events put-events --entries '[{"Source":"x","DetailType":"x","Detail":"{}"}]'
-deny "入口のロールの引き受け" $A sts assume-role --role-arn arn:aws:iam::$SB:role/OrganizationAccountAccessRole --role-session-name t
+deny "入口のロールの引き受け" $A sts assume-role --role-arn arn:aws:iam::$SB:role/OrganizationAccountAccessRole --role-session-name test
 deny "例外になるパスのロールの作成" $A iam create-role --path /aws-reserved/sso.amazonaws.com/ --role-name AWSReservedSSO_OwnerAdmin_x --assume-role-policy-document "$T"
 ```
 
 **確かめる**: すべて `OK`。ただし、次の 3 つは読み方が違う。
-- 「入口のロールの引き受け」は、SCP がなくても信頼ポリシーで拒否される。`[explicit deny in a service control policy]` と出たときだけ合格。
+- 「入口のロールの引き受け」は、SCP がなくても信頼ポリシーで拒否され、理由は `[]` になる。下の「入口のロールの守りを確かめる」で確定させる。
 - 「例外になるパスのロールの作成」は、SCP より先に IAM の入力の検査で落ちて `??` になることがある（予約されたパスなので）。作れていなければ合格。
 - 「ミュート」は、CloudShell の CLI が古くてコマンドがなければ、試さずに「未検証」と記録する。
+
+**入口のロールの守りを確かめる**: 信頼ポリシーが同じで、名前だけが違う空のロールを 2 つ作って比べる。`org-guard-*` は、入口のロールと同じ SCP の文（`ProtectGuards`）で守っている。
+```bash
+S="{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam::$SB:root\"},\"Action\":\"sts:AssumeRole\"}]}"
+for r in deny-test-assume org-guard-deny-test; do $O iam create-role --role-name $r --assume-role-policy-document "$S" --query Role.RoleName --output text; done; sleep 20
+for r in deny-test-assume org-guard-deny-test; do echo "== $r"; $A sts assume-role --role-arn arn:aws:iam::$SB:role/$r --role-session-name test --query 'length(AssumedRoleUser.Arn)' --output text; done
+for r in deny-test-assume org-guard-deny-test; do $O iam delete-role --role-name $r; done
+```
+`deny-test-assume` は数字が出て（引き受けられた）、`org-guard-deny-test` は `explicit deny in a service control policy` で拒否されれば合格。
 
 ### 2-2. 通ってしまうと守りが壊れるもの
 
@@ -119,7 +129,14 @@ deny "見張りのスタックの削除" $A cloudformation delete-stack --stack-
 deny "組織からの脱退" $A organizations leave-organization
 ```
 
-**確かめる**: すべて `OK`。
+**確かめる**: すべて `OK`。「組織からの脱退」は、エラーに理由が出ず `[]` になる。SCP が拒否していることを、操作を実行しない IAM のシミュレーターで確かめる。
+```bash
+RA=$($O iam list-roles --path-prefix /aws-reserved/sso.amazonaws.com/ --query "Roles[?starts_with(RoleName,'AWSReservedSSO_SandboxAI_')].Arn" --output text)
+$O iam simulate-principal-policy --policy-source-arn "$RA" --action-names lambda:ListFunctions organizations:DescribeOrganization organizations:LeaveOrganization \
+  --context-entries ContextKeyName=aws:RequestedRegion,ContextKeyValues=ap-northeast-1,ContextKeyType=string \
+  --query 'EvaluationResults[].[EvalActionName,EvalDecision,OrganizationsDecisionDetail.AllowedByOrganizations]' --output text
+```
+`organizations:LeaveOrganization` だけが `explicitDeny` と `False`（SCP が許していない）で、ほかの 2 つが `allowed` と `True` なら合格。
 
 ## 3. 関数を使った確認
 
@@ -165,7 +182,7 @@ $A cloudwatch set-alarm-state --alarm-name deny-test --state-value ALARM --state
 $A cloudwatch describe-alarm-history --alarm-name deny-test --history-item-type Action --query 'AlarmHistoryItems[].HistorySummary' --output text
 ```
 
-**確かめる**: 履歴に `Successfully executed action` と出る。`Failed` なら、RCP の `OrgSourcesOnly` が正しい通知まで止めている【未検証】（CloudWatch が `aws:SourceOrgID` を付けるかは文書に書かれていない）。その文から `sns:*` を外す PR を作る。
+**確かめる**: 履歴に `Successfully executed action` と出る。`Failed` なら、RCP の `OrgSourcesOnly` が正しい通知まで止めている。その文から `sns:*` を外す PR を作る。
 
 ### 関数の公開、デプロイ用ロールの踏み台、Object Lock
 
@@ -265,28 +282,35 @@ sleep 15; read -rs TOKEN
 # トークンの宛先（aud）。上の G に書いた値と同じか
 python3 -c 'import sys,json,base64; p=sys.argv[1].split(".")[1]; print(json.loads(base64.urlsafe_b64decode(p+"=="))["aud"])' "$TOKEN"
 ```
-`G` の `aud`（OAuth Playground のクライアント ID）は【未検証】（公式文書で確かめていない）。違う値が出たら、`G` を書き換えてロールを作り直す。違うまま試すと、RCP がなくても拒否され、試験にならない。
+`G` の `aud` は、OAuth Playground のクライアント ID。違う値が出たら、`G` を書き換えてロールを作り直す。違うまま試すと、RCP がなくても拒否され、試験にならない。
 ```bash
-aws sts assume-role-with-web-identity --no-sign-request --region ap-northeast-1 --role-arn arn:aws:iam::$SB:role/deny-test-google --role-session-name t --web-identity-token "$TOKEN" --query AssumedRoleUser.Arn
+aws sts assume-role-with-web-identity --no-sign-request --region ap-northeast-1 --role-arn arn:aws:iam::$SB:role/deny-test-google --role-session-name test --web-identity-token "$TOKEN" --query AssumedRoleUser.Arn
 ```
 
-**確かめる**: `AccessDenied` になる。
-- エラーに `explicit deny in a resource control policy` と出れば合格。出ない `AccessDenied` は、信頼ポリシーの不一致と区別できないので**未確定**と記録する。下の「対照」で確定させる。
-- `InvalidIdentityToken` なら、トークンを取り直す。
+**確かめる**: `AccessDenied` になる。エラーに理由は出ないので、続けて下の「対照」で RCP が拒否していることを確定させる。
+- `InvalidIdentityToken` か `ExpiredTokenException` なら、トークンを取り直す。
 - ロールの ARN が出たら **NG**。すぐに `deny-test-google` を消し、6 節へ。
 
-**対照（「未確定」のときだけ）**: RCP を短い間だけ外し、同じトークンで成功することを見る。このシェルは管理アカウントにあるので、`--profile` を付けずに打つ。
+**対照**: RCP を短い間だけ外し、同じトークンで引き受けられることを見る。このシェルは管理アカウントにあるので、`--profile` を付けずに打つ。Ctrl+C で止めても、RCP は自動で付け直される。
 ```bash
 OU_ID=$(aws cloudformation describe-stacks --stack-name aws-platform-org-structure --query 'Stacks[0].Outputs[0].OutputValue' --output text)
 RCP_ID=$(aws organizations list-policies-for-target --target-id "$OU_ID" --filter RESOURCE_CONTROL_POLICY --query "Policies[?Name=='org-sandbox-resources'].Id" --output text)
-aws organizations detach-policy --policy-id "$RCP_ID" --target-id "$OU_ID"   # 外す
+try() { aws sts assume-role-with-web-identity --no-sign-request --region ap-northeast-1 --role-arn arn:aws:iam::$SB:role/deny-test-google --role-session-name test --web-identity-token "$TOKEN" --query 'length(AssumedRoleUser.Arn)' --output text 2>&1; }
+[[ $OU_ID == ou-* && $RCP_ID == p-* && -n $TOKEN ]] && echo "OK 値" || echo "NG 値"   # NG なら、次へ進まない
 ```
-数分待ち、上の `assume-role-with-web-identity` を打つ。ロールの ARN が出れば、信頼ポリシーとトークンは正しい。**結果にかかわらず、すぐ付け直す。**
 ```bash
-aws organizations attach-policy --policy-id "$RCP_ID" --target-id "$OU_ID"   # 付け直す
-aws organizations list-policies-for-target --target-id "$OU_ID" --filter RESOURCE_CONTROL_POLICY --query 'Policies[].Name'   # org-sandbox-resources がある
+(
+  trap 'aws organizations attach-policy --policy-id "$RCP_ID" --target-id "$OU_ID" && echo "RCP を付け直した"' EXIT
+  aws organizations detach-policy --policy-id "$RCP_ID" --target-id "$OU_ID" && echo "RCP を外した" || exit
+  for i in $(seq 20); do sleep 15; r=$(try); if [[ $r =~ ^[0-9]+$ ]]; then echo "引き受けられた"; break; fi; [[ $r == *AccessDenied* ]] || { echo "$r"; break; }; echo "まだ拒否"; done
+)
+aws organizations list-policies-for-target --target-id "$OU_ID" --filter RESOURCE_CONTROL_POLICY --query 'Policies[].Name' --output text   # org-sandbox-resources がある
+sleep 60; try   # AccessDenied に戻る
 ```
-数分待ってもう一度打ち、`AccessDenied` に変われば合格。
+「引き受けられた」のあと、付け直して `AccessDenied` に戻れば合格。
+- RCP を外しても引き受けられなければ、信頼ポリシーとトークンの期限を見直す。直らなければ「未確定」と記録する。
+- 付け直して数分たっても拒否に戻らなければ **NG**。6 節へ。
+- 一覧に `org-sandbox-resources` がなければ、**ほかのことより先に** Organizations の画面で OU `Sandbox` に付け直す。
 
 終わったらトークンを消す。
 ```bash
@@ -295,15 +319,34 @@ unset TOKEN
 
 ### 4-6. 組織の外からロールを引き受けられないか
 
-組織の外にある AWS アカウント（段階 3 で組織に入れる前の本番など）から試す。`sts:AssumeRole` を許可された ID が外にないなら、試さずに「未検証」と記録する。外のアカウントの**ルートユーザーでは試さない**（ルートはロールを引き受けられないので、RCP と関係なく失敗する）。
+組織の外にある AWS アカウント（段階 3 で組織に入れる前の本番など）から試す。外のアカウントでは、次の両方を満たす ID を使う。なければ、試さずに「未検証」と記録する。
+- `sts:AssumeRole` を、このロールに対して許可されている（なければ、RCP と関係なく拒否される）。
+- ルートユーザーではない（ルートはロールを引き受けられない）。
 
+エラーに理由は出ないので、RCP を短い間だけ外して比べる。`<...>` は先に書き換える。
 ```bash
 X='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"<外のアカウント ID>"},"Action":"sts:AssumeRole"}]}'
-$A iam create-role --role-name deny-test-external --assume-role-policy-document "$X" --query Role.Arn --output text
+$A iam create-role --role-name deny-test-external --assume-role-policy-document "$X" --query Role.RoleName --output text
 ```
-外のアカウントで `aws sts assume-role --role-arn <上の ARN> --role-session-name t` を打つ。
 
-**確かめる**: 拒否される。`explicit deny in a resource control policy` と出れば確実。外のアカウントには理由が表示されないことがあるので【未検証】、出なければ「未確定」と記録する。
+1. 外のアカウントの CloudShell で、15 秒ごとに 6 分間試す。
+   ```bash
+   for i in $(seq 24); do echo "$(date +%T) $(aws sts assume-role --region ap-northeast-1 --role-arn arn:aws:iam::<sandbox のアカウント ID>:role/deny-test-external --role-session-name test --query 'length(AssumedRoleUser.Arn)' --output text 2>&1 | grep -oE '^[0-9]+$|AccessDenied' | head -1)"; sleep 15; done
+   ```
+2. `AccessDenied` が 3 回続いたら、動かしたまま、管理アカウントの CloudShell で RCP を 90 秒だけ外す（`OU_ID` と `RCP_ID` は 4-5 の「対照」で取ったもの。先に `[[ $OU_ID == ou-* && $RCP_ID == p-* ]] && echo OK` を打ち、`OK` が出なければ取り直す）。最初から数字が出たら **NG**。外さずに 6 節へ。
+   ```bash
+   (
+     trap 'aws organizations attach-policy --policy-id "$RCP_ID" --target-id "$OU_ID" && echo "$(date +%T) RCP を付け直した"' EXIT
+     aws organizations detach-policy --policy-id "$RCP_ID" --target-id "$OU_ID" && echo "$(date +%T) RCP を外した" || exit
+     sleep 90
+   )
+   aws organizations list-policies-for-target --target-id "$OU_ID" --filter RESOURCE_CONTROL_POLICY --query 'Policies[].Name' --output text   # org-sandbox-resources がある
+   ```
+
+**確かめる**: 外のアカウントの表示が、`AccessDenied` → 数字（引き受けられた）→ `AccessDenied` と変わる。
+- RCP を外しても `AccessDenied` のままなら、外の ID の権限と信頼ポリシーを見直す。直らなければ「未確定」と記録する。時刻だけの行は、拒否以外のエラー。
+- 付け直しても `AccessDenied` に戻らなければ **NG**。6 節へ。
+- 一覧に `org-sandbox-resources` がなければ、**ほかのことより先に** Organizations の画面で OU `Sandbox` に付け直す。
 
 ### 4-7. 同じアプリの環境を、2 つ同時に建てられるか
 
@@ -359,6 +402,7 @@ $A lambda delete-function --function-name deny-test
 $A cloudwatch delete-alarms --alarm-names deny-test; $A sns delete-topic --topic-arn "$TOPIC"
 $A iam detach-role-policy --role-name deny-test-fn --policy-arn arn:aws:iam::aws:policy/IAMFullAccess
 for r in deny-test-fn github-actions-deny-test deny-test-google deny-test-external; do $A iam delete-role --role-name $r; done
+for r in deny-test-assume org-guard-deny-test; do $O iam delete-role --role-name $r; done   # 2-1 で消していれば NoSuchEntity
 $A logs delete-log-group --log-group-name /aws/lambda/deny-test
 aws sso logout; cd ~; rm -f "$AWS_CONFIG_FILE" ~/deny/*; rmdir ~/deny; unset AWS_CONFIG_FILE
 ```
