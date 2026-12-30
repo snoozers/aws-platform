@@ -397,11 +397,14 @@ AI が動く PC に自分の認証が残っていると、AI が承認やルー�
    gh auth setup-git
    ```
 3. キーチェーンアクセスで `github.com` を検索し、自分のアカウントの項目を消す。
-4. 自分のアカウントの Settings → SSH and GPG keys で、この PC の鍵を消す。
+4. 自分のアカウントの Settings → SSH and GPG keys で、この PC の鍵を消す。SSH で clone したリポジトリがあれば、先に HTTPS へ向ける（鍵を消すと、push も fetch もできなくなる）。
+   ```bash
+   git config --global url."https://github.com/".insteadOf "git@github.com:"
+   ```
 5. 同じ Settings → Applications → Authorized OAuth Apps で「GitHub CLI」を取り消し、Developer settings → Personal access tokens で、この PC に置いたトークンを消す。
 6. AI が使うブラウザプロファイルで、GitHub の自分のアカウントからサインアウトする。
 7. AI が使う **GitHub の MCP サーバー**の認証を替える。`gh` とは別にトークンを持っていて、残っているとマージや設定の変更ができてしまう。
-   - Claude Code で `/mcp` を開き、GitHub のサーバーを確かめる。AI 用の GitHub アカウントのトークンに替えるか、外す。claude.ai のコネクタとプラグインの分も見る。
+   - Claude Code で `/mcp` を開き、GitHub のサーバーを確かめ、**外す**（`claude mcp remove github -s user`）。同じことは `gh` でできる。要るときだけ、AI 用の GitHub アカウントのトークンに替える。claude.ai のコネクタとプラグインの分も見る。
    - 古いトークンは、自分のアカウントの Developer settings で取り消す（手順 5）。どれが使われているか分からなければ、**この PC 用のトークンをすべて取り消す**のが確実。
    - シェルの設定で `GH_TOKEN` や `GITHUB_TOKEN` を入れていれば、消す。
 8. **コミットの作者は自分のままにする。** 認証（push と PR の作成をする人）を AI 用に替えても、作者は別の設定なので変わらない。自分の noreply のアドレス（GitHub の Settings → Emails に書かれている）を入れる。
@@ -431,13 +434,18 @@ Claude Code を開き直し、「GitHub の MCP で `get_me` を呼んで、ア�
 
 ### B-5. クラウドの Claude Code の身元を確かめる
 
-クラウドの Claude Code は、claude.ai につないだ GitHub アカウントの権限で動く。PR の作成者とコミットの作者が誰になるかは【未検証】（文書に書かれていない）なので、ここで試す。
+クラウドの Claude Code は、claude.ai につないだ GitHub アカウントの権限で動く。PR の作成者は、つないだアカウントになる。コミットの作者は、何もしないと `Claude` になる（どちらも 2026-12 に確認。文書には書かれていない）。
 
 1. claude.ai の Customize → Connectors で GitHub を**切断**する。
 2. ブラウザで GitHub に **AI 用の GitHub アカウント**でサインインした状態で、claude.ai/code から GitHub をつなぎ直す。
 3. Claude の GitHub App を自分のアカウントに入れている場合は、対象のリポジトリが必要なものだけになっているかを見る（Settings → Applications → Installed GitHub Apps）。
-4. クラウドのセッションで、アプリのリポジトリに 1 行だけ変える PR を作らせる。
-5. PR のコミットの作者を見る。
+4. クラウドの環境の「Environment variables」に、コミットの作者を入れる。`GIT_COMMITTER_…` は入れない（コミッターが `Claude` のままなら、GitHub の「Verified」の署名が付く）。
+   ```
+   GIT_AUTHOR_NAME=snoozers
+   GIT_AUTHOR_EMAIL=<数字>+snoozers@users.noreply.github.com
+   ```
+5. **新しい**クラウドのセッションで、アプリのリポジトリに 1 行だけ変える PR を作らせる。
+6. PR のコミットの作者を見る。
    ```bash
    gh api repos/snoozers/lazy-home/pulls/<PR番号>/commits --jq '.[] | "\(.sha[0:7]) \(.commit.author.email) \(.author.login)"'
    ```
@@ -446,7 +454,7 @@ Claude Code を開き直し、「GitHub の MCP で `get_me` を呼んで、ア�
 
 違ったとき:
 
-- **コミットの作者だけが違う**: クラウドの環境の「Environment variables」に、`GIT_AUTHOR_NAME`・`GIT_AUTHOR_EMAIL`・`GIT_COMMITTER_NAME`・`GIT_COMMITTER_EMAIL` を自分の名前と noreply のアドレスで入れ、もう一度試す（クラウドで効くかは【未検証】）。それでも変わらなければ、クラウドのコミットは自分の成果として数えられないと記録し、使い続けるかを決める。
+- **コミットの作者だけが違う**: 手順 4 の環境変数と、そのあとに新しいセッションで試したかを確かめる。それでも変わらなければ、クラウドのコミットは自分の成果として数えられないと記録し、使い続けるかを決める。
 - **PR の作成者か push した人が、自分のアカウントになっている**: クラウドの Claude に自分の権限が渡っている。GitHub を切断したままにし、クラウドからの PR は使わずに相談する。
 
 ### B-6. マージできないことを確かめる
@@ -466,7 +474,7 @@ B-5 の PR（なければ AI 用の GitHub アカウントで作った PR）で�
    gh run list --repo snoozers/lazy-home --workflow security.yml --limit 3
    gh run view <実行の ID> --repo snoozers/lazy-home
    ```
-5. **必ず行う**: 自分のアカウント（人用のプロファイルか iPhone）で Approve すると、マージできるようになることを見る。これで、止めていたのが承認だけだったと分かる。コミットの作者が自分でも承認が数えられるかは【未検証】（文書からそう読めるだけ）。数えられなければ、マージせずに記録して相談する。
+5. **必ず行う**: 自分のアカウント（人用のプロファイルか iPhone）で Approve すると、マージできるようになることを見る。これで、止めていたのが承認だけだったと分かる。コミットの作者が自分でも、承認は数えられる（2026-12 に確認）。数えられなければ、マージせずに記録して相談する。
 6. マージのボタンが「Create a merge commit」だけなのを見る。
 7. 試しの PR はマージせずに閉じる。最初の本物の PR をマージしたら、1 日あとに自分のプロフィールのグラフで、コミットが数えられているのを見る（条件は、このページの最後の「参考」）。
 
